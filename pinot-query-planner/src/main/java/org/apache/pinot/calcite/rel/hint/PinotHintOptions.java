@@ -138,6 +138,9 @@ public class PinotHintOptions {
     public static final String LEFT_DISTRIBUTION_TYPE = "left_distribution_type";
     public static final String RIGHT_DISTRIBUTION_TYPE = "right_distribution_type";
 
+    /// Keep consecutive broadcast inner joins in the same stage when the probe rows are already distributed.
+    public static final String FUSE_BROADCAST_JOINS = "fuse_broadcast_joins";
+
     /// Max rows allowed to build the right table hash collection.
     public static final String MAX_ROWS_IN_JOIN = "max_rows_in_join";
 
@@ -243,5 +246,10 @@ public class PinotHintOptions {
     /// Indicates whether the table is replicated across all workers. When table is replicated across all workers,
     /// we can execute the same query on all workers to achieve broadcast without network shuffle.
     public static final String IS_REPLICATED = "is_replicated";
+
+    /// Returns whether the given table hint options declare the table replicated across all workers.
+    public static boolean isReplicated(Map<String, String> tableOptions) {
+      return Boolean.parseBoolean(tableOptions.get(IS_REPLICATED));
+    }
   }
 }

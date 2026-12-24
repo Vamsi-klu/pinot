@@ -174,7 +174,9 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private static final RetryPolicy DEFAULT_RETRY_POLICY = RetryPolicies.exponentialBackoffRetryPolicy(10, 1000L, 1.2f);
   public static final String COMMITTING_SEGMENTS = "committingSegments";
   private static final int STARTING_SEQUENCE_NUMBER = 0; // Initial sequence number for new table segments
-  private static final String METADATA_EVENT_NOTIFIER_PREFIX = "metadata.event.notifier";
+  // Not imported: the controller's own Constants class is already imported here.
+  private static final String METADATA_TAR_GZ_FILE_EXT =
+      org.apache.pinot.spi.ingestion.batch.spec.Constants.METADATA_TAR_GZ_FILE_EXT;
 
   // Max time to wait for all LLC segments to complete committing their metadata while stopping the controller.
   private static final long MAX_LLC_SEGMENT_METADATA_COMMIT_TIME_MILLIS = 30_000L;
@@ -230,9 +232,8 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     _clusterName = helixResourceManager.getHelixClusterName();
     _controllerConf = controllerConf;
     _controllerMetrics = controllerMetrics;
-    _metadataEventNotifierFactory =
-        MetadataEventNotifierFactory.loadFactory(controllerConf.subset(METADATA_EVENT_NOTIFIER_PREFIX),
-            helixResourceManager);
+    _metadataEventNotifierFactory = MetadataEventNotifierFactory.loadFactory(
+        controllerConf.subset(CommonConstants.Minion.METADATA_EVENT_OBSERVER_PREFIX), helixResourceManager);
     _flushThresholdUpdateManager = new FlushThresholdUpdateManager();
 
     _isDeepStoreLLCSegmentUploadRetryEnabled = controllerConf.isDeepStoreRetryUploadLLCSegmentEnabled();
@@ -600,11 +601,14 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
     URI tableDirURI = URIUtils.getUri(_controllerConf.getDataDir(), rawTableName);
     PinotFS pinotFS = PinotFSFactory.create(tableDirURI.getScheme());
     String uriToMoveTo = moveSegmentFile(rawTableName, segmentName, segmentLocation, pinotFS);
+    moveMetadataTarFile(realtimeTableName, rawTableName, segmentName,
+        committingSegmentDescriptor.getMetadataTarLocation(), pinotFS);
 
     if (!isTmpSegmentAsyncDeletionEnabled()) {
       try {
         for (String uri : pinotFS.listFiles(tableDirURI, false)) {
-          if (uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName))) {
+          if (uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName))
+              || uri.contains(SegmentCompletionUtils.getTmpSegmentNamePrefix(segmentName + METADATA_TAR_GZ_FILE_EXT))) {
             LOGGER.warn("Deleting temporary segment file: {}", uri);
             Preconditions.checkState(pinotFS.delete(new URI(uri), true), "Failed to delete file: %s", uri);
           }
@@ -619,6 +623,51 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
   private boolean isPeerUrl(String segmentLocation) {
     return segmentLocation.regionMatches(true, 0, CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME, 0,
         CommonConstants.Segment.PEER_SEGMENT_DOWNLOAD_SCHEME.length());
+  }
+
+  /// Moves the metadata sidecar the server uploaded under a tmp name to `<segment>.metadata.tar.gz`, like
+  /// [#moveSegmentFile] does for the segment file. Best effort: a failure is logged and counted, and never fails the
+  /// commit.
+  private void moveMetadataTarFile(String realtimeTableName, String rawTableName, String segmentName,
+      @Nullable String metadataTarLocation, PinotFS pinotFS) {
+    if (metadataTarLocation == null) {
+      return;
+    }
+    URI uriToMoveTo = createSegmentPath(rawTableName, segmentName + METADATA_TAR_GZ_FILE_EXT);
+    try {
+      if (pinotFS.move(URIUtils.getUri(metadataTarLocation), uriToMoveTo, true)) {
+        LOGGER.info("Moved metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
+            uriToMoveTo);
+        return;
+      }
+      LOGGER.warn("Failed to move metadata tar of segment: {} from: {} to: {}", segmentName, metadataTarLocation,
+          uriToMoveTo);
+    } catch (Exception e) {
+      LOGGER.warn("Caught exception while moving metadata tar of segment: {} from: {} to: {}", segmentName,
+          metadataTarLocation, uriToMoveTo, e);
+    }
+    _controllerMetrics.addMeteredTableValue(realtimeTableName, ControllerMeter.REALTIME_METADATA_TAR_MOVE_FAILURE,
+        1L);
+  }
+
+  /// Drops the sidecar of a segment that is about to be replaced, so a sidecar only ever describes the segment file
+  /// next to it. Unlike sidecar publication this is not best effort: if the previous sidecar cannot be ruled out, the
+  /// replace fails and is retried.
+  private void deleteMetadataTarFile(String rawTableName, String segmentName, PinotFS pinotFS)
+      throws IOException {
+    URI metadataTarUri = createSegmentPath(rawTableName, segmentName + METADATA_TAR_GZ_FILE_EXT);
+    try {
+      if (pinotFS.exists(metadataTarUri) && !pinotFS.delete(metadataTarUri, true)) {
+        throw new IOException("Failed to delete previous metadata tar of segment: " + segmentName + " at: "
+            + metadataTarUri);
+      }
+    } catch (Exception e) {
+      LOGGER.warn("Cannot invalidate previous metadata tar of segment: {} at: {}", segmentName, metadataTarUri, e);
+      _controllerMetrics.addMeteredTableValue(TableNameBuilder.REALTIME.tableNameWithType(rawTableName),
+          ControllerMeter.REALTIME_METADATA_TAR_INVALIDATE_FAILURE, 1L);
+      throw new IOException("Failed to invalidate previous metadata tar of segment: " + segmentName + " at: "
+          + metadataTarUri, e);
+    }
   }
 
   /// This method is invoked after the realtime segment is uploaded but before a response is sent to the server.
@@ -2217,31 +2266,36 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
         instancePartitionsMap);
   }
 
-  private Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
+  @VisibleForTesting
+  Map<Integer, StreamPartitionMsgOffset> fetchPartitionGroupIdToSmallestOffset(List<StreamConfig> streamConfigs,
       IdealState idealState, Map<Integer, SegmentZKMetadata> latestSegmentZKMetadataMap) {
     // Build consumption status from pre-computed ZK metadata map instead of rescanning IdealState (O(1) vs O(N))
     List<PartitionGroupConsumptionStatus> currentPartitionGroupConsumptionStatusList =
         buildPartitionGroupConsumptionStatusFromZKMetadata(latestSegmentZKMetadataMap, streamConfigs);
 
-    Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
-    for (StreamConfig streamConfig : streamConfigs) {
-      OffsetCriteria originalOffsetCriteria = streamConfig.getOffsetCriteria();
-      streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
-
+    List<OffsetCriteria> originalOffsetCriteria = streamConfigs.stream().map(StreamConfig::getOffsetCriteria).toList();
+    try {
+      for (StreamConfig streamConfig : streamConfigs) {
+        streamConfig.setOffsetCriteria(OffsetCriteria.SMALLEST_OFFSET_CRITERIA);
+      }
       // Kinesis shard-split flow requires us to pass currentPartitionGroupConsumptionStatusList so that
       // we can check if it is completely consumed. Kafka needs stream offsets for every partition in this path, so
       // forceGetOffsetFromStream lets its metadata provider fetch offsets from the stream instead of reusing
       // current status offsets.
       List<StreamMetadata> streamMetadataList = getNewStreamMetadataList(
           streamConfigs, currentPartitionGroupConsumptionStatusList, idealState, true);
-      streamConfig.setOffsetCriteria(originalOffsetCriteria);
+      Map<Integer, StreamPartitionMsgOffset> partitionGroupIdToSmallestOffset = new HashMap<>();
       for (StreamMetadata streamMetadata : streamMetadataList) {
         for (PartitionGroupMetadata metadata : streamMetadata.getPartitionGroupMetadataList()) {
           partitionGroupIdToSmallestOffset.put(metadata.getPartitionGroupId(), metadata.getStartOffset());
         }
       }
+      return partitionGroupIdToSmallestOffset;
+    } finally {
+      for (int streamIndex = 0; streamIndex < streamConfigs.size(); streamIndex++) {
+        streamConfigs.get(streamIndex).setOffsetCriteria(originalOffsetCriteria.get(streamIndex));
+      }
     }
-    return partitionGroupIdToSmallestOffset;
   }
 
   /// Builds [PartitionGroupConsumptionStatus] list from the pre-computed latest segment ZK metadata map,
@@ -3115,6 +3169,10 @@ public class PinotLLCRealtimeSegmentManager implements PinotClusterConfigChangeL
       throws IOException {
     URI segmentFileURI = URIUtils.getUri(segmentLocation);
     URI uriToMoveTo = createSegmentPath(rawTableName, segmentName);
+    // An earlier attempt for this segment (e.g. one that published its files and then failed the ZK metadata commit)
+    // may have left a sidecar describing a different build. Drop it before replacing the segment file, on both the
+    // commit and the deep store repair path, so a sidecar only ever describes the segment file next to it.
+    deleteMetadataTarFile(rawTableName, segmentName, pinotFS);
     Preconditions.checkState(pinotFS.move(segmentFileURI, uriToMoveTo, true),
         "Failed to move segment file for segment: %s from: %s to: %s", segmentName, segmentLocation, uriToMoveTo);
     return uriToMoveTo.toString();
