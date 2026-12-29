@@ -19,6 +19,9 @@
 package org.apache.pinot.controller.helix.core;
 
 import com.google.common.collect.BiMap;
+import java.lang.management.LockInfo;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -29,9 +32,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.commons.lang3.tuple.Pair;
 import org.apache.helix.AccessOption;
 import org.apache.helix.HelixAdmin;
 import org.apache.helix.PropertyPathBuilder;
@@ -46,6 +55,7 @@ import org.apache.helix.zookeeper.datamodel.ZNRecord;
 import org.apache.helix.zookeeper.zkclient.exception.ZkBadVersionException;
 import org.apache.pinot.common.assignment.PartitionAssignmentUtils;
 import org.apache.pinot.common.exception.InvalidConfigException;
+import org.apache.pinot.common.exception.TableConfigVersionMismatchException;
 import org.apache.pinot.common.exception.TableNotFoundException;
 import org.apache.pinot.common.lineage.LineageEntryState;
 import org.apache.pinot.common.lineage.SegmentLineage;
@@ -108,6 +118,7 @@ import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -1184,6 +1195,143 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
     }
   }
 
+  @Test
+  public void testUpdateTableConfigRejectsStaleVersionAndPreservesInterveningConfig()
+      throws Exception {
+    String rawTableName = "tableConfigCompareAndSetTest";
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    addDummySchema(rawTableName);
+
+    IngestionConfig initialIngestionConfig = new IngestionConfig();
+    initialIngestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(
+        List.of(Map.of("input.fs.prop.secretKey", "initial-value")), "REFRESH", "DAILY"));
+    TableConfig initialTableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+        .setBrokerTenant(BROKER_TENANT_NAME)
+        .setServerTenant(SERVER_TENANT_NAME)
+        .setIngestionConfig(initialIngestionConfig)
+        .build();
+    waitForEVToDisappear(initialTableConfig.getTableName());
+    _helixResourceManager.addTable(initialTableConfig);
+
+    try {
+      Pair<TableConfig, Integer> staleRead =
+          _helixResourceManager.getTableConfigWithVersion(offlineTableName, false, false);
+      assertNotNull(staleRead);
+
+      IngestionConfig interveningIngestionConfig = new IngestionConfig();
+      interveningIngestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(
+          List.of(Map.of("input.fs.prop.secretKey", "intervening-value")), "REFRESH", "DAILY"));
+      TableConfig interveningTableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+          .setBrokerTenant(BROKER_TENANT_NAME)
+          .setServerTenant(SERVER_TENANT_NAME)
+          .setIngestionConfig(interveningIngestionConfig)
+          .build();
+      _helixResourceManager.updateTableConfig(interveningTableConfig);
+
+      IngestionConfig staleIngestionConfig = new IngestionConfig();
+      staleIngestionConfig.setBatchIngestionConfig(new BatchIngestionConfig(
+          List.of(Map.of("input.fs.prop.secretKey", "stale-value")), "REFRESH", "DAILY"));
+      TableConfig staleTableConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+          .setBrokerTenant(BROKER_TENANT_NAME)
+          .setServerTenant(SERVER_TENANT_NAME)
+          .setIngestionConfig(staleIngestionConfig)
+          .build();
+      assertThrows(TableConfigVersionMismatchException.class,
+          () -> _helixResourceManager.updateTableConfig(staleTableConfig, staleRead.getRight(), false));
+
+      TableConfig storedTableConfig =
+          _helixResourceManager.getTableConfigWithVersion(offlineTableName, false, false).getLeft();
+      assertEquals(storedTableConfig.getIngestionConfig().getBatchIngestionConfig().getBatchConfigMaps().get(0)
+          .get("input.fs.prop.secretKey"), "intervening-value");
+    } finally {
+      _helixResourceManager.deleteOfflineTable(rawTableName);
+      deleteSchema(rawTableName);
+    }
+  }
+
+  @Test
+  public void testAtomicSchemaAndHybridConfigUpdateRollsBackOnSecondConfigRace()
+      throws Exception {
+    String rawTableName = "atomicHybridConfigRaceTest";
+    String offlineTableName = TableNameBuilder.OFFLINE.tableNameWithType(rawTableName);
+    String realtimeTableName = TableNameBuilder.REALTIME.tableNameWithType(rawTableName);
+    addDummySchema(rawTableName);
+
+    try {
+      TableConfig initialOfflineConfig = new TableConfigBuilder(TableType.OFFLINE).setTableName(rawTableName)
+          .setBrokerTenant(BROKER_TENANT_NAME)
+          .setServerTenant(SERVER_TENANT_NAME)
+          .build();
+      waitForEVToDisappear(offlineTableName);
+      _helixResourceManager.addTable(initialOfflineConfig);
+      TableConfig initialRealtimeConfig = new TableConfigBuilder(TableType.REALTIME).setTableName(rawTableName)
+          .setBrokerTenant(BROKER_TENANT_NAME)
+          .setServerTenant(SERVER_TENANT_NAME)
+          .setStreamConfigs(FakeStreamConfigUtils.getDefaultLowLevelStreamConfigs().getStreamConfigsMap())
+          .build();
+      waitForEVToDisappear(realtimeTableName);
+      _helixResourceManager.addTable(initialRealtimeConfig);
+
+      Pair<Schema, Integer> schemaSnapshot = _helixResourceManager.getSchemaWithVersion(rawTableName);
+      Pair<TableConfig, Integer> offlineSnapshot =
+          _helixResourceManager.getTableConfigWithVersion(offlineTableName, false, false);
+      Pair<TableConfig, Integer> realtimeSnapshot =
+          _helixResourceManager.getTableConfigWithVersion(realtimeTableName, false, false);
+      assertNotNull(schemaSnapshot);
+      assertNotNull(offlineSnapshot);
+      assertNotNull(realtimeSnapshot);
+
+      String originalSchemaDescription = schemaSnapshot.getLeft().getDescription();
+      Schema updatedSchema = schemaSnapshot.getLeft();
+      updatedSchema.setDescription("atomic update should roll back");
+      TableConfig updatedOfflineConfig = new TableConfig(offlineSnapshot.getLeft());
+      updatedOfflineConfig.setQueryConfig(new QueryConfig(11_000L, null, null, null, null, null));
+      TableConfig updatedRealtimeConfig = new TableConfig(realtimeSnapshot.getLeft());
+      updatedRealtimeConfig.setQueryConfig(new QueryConfig(22_000L, null, null, null, null, null));
+      TableConfig interveningRealtimeConfig = new TableConfig(realtimeSnapshot.getLeft());
+      interveningRealtimeConfig.setQueryConfig(new QueryConfig(33_000L, null, null, null, null, null));
+
+      PinotHelixResourceManager resourceManager = spy(_helixResourceManager);
+      doAnswer(invocation -> {
+        assertTrue(ZKMetadataProvider.setTableConfig(
+            _propertyStore, interveningRealtimeConfig, realtimeSnapshot.getRight()));
+        return _helixResourceManager.multiWriteZK();
+      }).when(resourceManager).multiWriteZK();
+
+      Map<TableType, TableConfig> updates = new LinkedHashMap<>();
+      updates.put(TableType.OFFLINE, updatedOfflineConfig);
+      updates.put(TableType.REALTIME, updatedRealtimeConfig);
+      Map<TableType, Integer> expectedVersions = new LinkedHashMap<>();
+      expectedVersions.put(TableType.OFFLINE, offlineSnapshot.getRight());
+      expectedVersions.put(TableType.REALTIME, realtimeSnapshot.getRight());
+
+      assertThrows(TableConfigVersionMismatchException.class,
+          () -> resourceManager.updateTableConfigsAtomically(
+              updatedSchema, schemaSnapshot.getRight(), updates, expectedVersions, false, false));
+      verify(resourceManager).multiWriteZK();
+
+      Pair<Schema, Integer> storedSchema = _helixResourceManager.getSchemaWithVersion(rawTableName);
+      Pair<TableConfig, Integer> storedOfflineConfig =
+          _helixResourceManager.getTableConfigWithVersion(offlineTableName, false, false);
+      Pair<TableConfig, Integer> storedRealtimeConfig =
+          _helixResourceManager.getTableConfigWithVersion(realtimeTableName, false, false);
+      assertEquals(storedSchema.getRight(), schemaSnapshot.getRight());
+      assertEquals(storedSchema.getLeft().getDescription(), originalSchemaDescription);
+      assertEquals(storedOfflineConfig.getRight(), offlineSnapshot.getRight());
+      assertNull(storedOfflineConfig.getLeft().getQueryConfig());
+      assertEquals(storedRealtimeConfig.getRight().intValue(), realtimeSnapshot.getRight() + 1);
+      assertEquals(storedRealtimeConfig.getLeft().getQueryConfig().getTimeoutMs(), Long.valueOf(33_000L));
+    } finally {
+      if (_helixResourceManager.hasOfflineTable(rawTableName)) {
+        _helixResourceManager.deleteOfflineTable(rawTableName);
+      }
+      if (_helixResourceManager.hasRealtimeTable(rawTableName)) {
+        _helixResourceManager.deleteRealtimeTable(rawTableName);
+      }
+      deleteSchema(rawTableName);
+    }
+  }
+
   /// Tests the code path where a subset of merged segments (from the original segmentsTo list)
   /// is passed to the endReplace API.
   /// @throws Exception
@@ -1507,6 +1655,146 @@ public class PinotHelixResourceManagerStatelessTest extends ControllerTest {
     _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
     segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
     assertNull(segmentLineage);
+  }
+
+  /// Run A completes its replacement after run B's `startReplaceSegments` passed the existence check before the lineage
+  /// lock but before B takes the lock. B must be rejected instead of adding a second 'COMPLETED' entry for the same
+  /// 'segmentsFrom', even with 'forceCleanup = true'.
+  @Test
+  public void testStartReplaceSegmentsForceCleanupRejectsConcurrentlyCompletedEntry()
+      throws Exception {
+    addDummySchema(RAW_TABLE_NAME);
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setBrokerTenant(BROKER_TENANT_NAME)
+            .setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(tableConfig.getTableName());
+    _helixResourceManager.addTable(tableConfig);
+    for (int i = 0; i < 3; i++) {
+      _helixResourceManager.addNewSegment(OFFLINE_TABLE_NAME,
+          SegmentMetadataMockUtils.mockSegmentMetadata(OFFLINE_TABLE_NAME, "s" + i),
+          getDownloadURL(_controllerDataDir, RAW_TABLE_NAME, "s" + i));
+    }
+
+    // Run A starts replacing (s0, s1) -> (a0) and uploads its data, but has not ended yet
+    List<String> segmentsFrom = Arrays.asList("s0", "s1");
+    String lineageEntryIdA =
+        _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, segmentsFrom, List.of("a0"), true, null);
+    _helixResourceManager.addNewSegment(OFFLINE_TABLE_NAME,
+        SegmentMetadataMockUtils.mockSegmentMetadata(OFFLINE_TABLE_NAME, "a0"),
+        getDownloadURL(_controllerDataDir, RAW_TABLE_NAME, "a0"));
+
+    Throwable failure = startReplaceSegmentsWhileEndingOtherEntry(segmentsFrom, List.of("b0"), lineageEntryIdA);
+    assertTrue(failure instanceof IllegalStateException, String.valueOf(failure));
+    assertTrue(failure.getMessage().contains("Segment: s0 from 'segmentsFrom' does not exist"), failure.getMessage());
+
+    // Only A's entry exists, and nothing from run B is left behind
+    SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertEquals(segmentLineage.getLineageEntryIds(), Set.of(lineageEntryIdA));
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryIdA).getState(), LineageEntryState.COMPLETED);
+
+    // Partial overlap is rejected by the check before the lineage lock because s1 is already replaced
+    try {
+      _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, Arrays.asList("s1", "s2"), List.of("b1"), true,
+          null);
+      fail("Expected startReplaceSegments to reject partially overlapping segmentsFrom");
+    } catch (RuntimeException e) {
+      Throwable rootCause = e;
+      while (rootCause.getCause() != null) {
+        rootCause = rootCause.getCause();
+      }
+      assertTrue(rootCause instanceof IllegalStateException);
+      assertTrue(rootCause.getMessage().contains("does not exist"), rootCause.getMessage());
+    }
+    // A disjoint start is still accepted
+    String lineageEntryIdC =
+        _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, List.of("s2"), List.of("c0"), true, null);
+    segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertSetEquals(segmentLineage.getLineageEntryIds(), lineageEntryIdA, lineageEntryIdC);
+
+    _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
+  }
+
+  /// Initial push variant with empty 'segmentsFrom': run A completes after run B passed the check before the lineage
+  /// lock. B reuses A's 'segmentsTo', which A has now committed, so B must be rejected. Otherwise reverting B would
+  /// delete A's data.
+  @Test
+  public void testStartReplaceSegmentsForceCleanupRejectsConcurrentlyCommittedSegmentsTo()
+      throws Exception {
+    addDummySchema(RAW_TABLE_NAME);
+    TableConfig tableConfig =
+        new TableConfigBuilder(TableType.OFFLINE).setTableName(RAW_TABLE_NAME).setBrokerTenant(BROKER_TENANT_NAME)
+            .setServerTenant(SERVER_TENANT_NAME).build();
+    waitForEVToDisappear(tableConfig.getTableName());
+    _helixResourceManager.addTable(tableConfig);
+
+    // Run A starts pushing (a0) and uploads its data, but has not ended yet
+    String lineageEntryIdA =
+        _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, List.of(), List.of("a0"), true, null);
+    _helixResourceManager.addNewSegment(OFFLINE_TABLE_NAME,
+        SegmentMetadataMockUtils.mockSegmentMetadata(OFFLINE_TABLE_NAME, "a0"),
+        getDownloadURL(_controllerDataDir, RAW_TABLE_NAME, "a0"));
+
+    Throwable failure = startReplaceSegmentsWhileEndingOtherEntry(List.of(), Arrays.asList("a0", "b1"),
+        lineageEntryIdA);
+    assertTrue(failure instanceof IllegalStateException, String.valueOf(failure));
+    assertTrue(failure.getMessage().contains("Segment: a0 from 'segmentsTo' exists"), failure.getMessage());
+
+    SegmentLineage segmentLineage = SegmentLineageAccessHelper.getSegmentLineage(_propertyStore, OFFLINE_TABLE_NAME);
+    assertEquals(segmentLineage.getLineageEntryIds(), Set.of(lineageEntryIdA));
+    assertEquals(segmentLineage.getLineageEntry(lineageEntryIdA).getState(), LineageEntryState.COMPLETED);
+    assertEquals(_helixResourceManager.getSegmentsFor(OFFLINE_TABLE_NAME, true), List.of("a0"));
+
+    _helixResourceManager.deleteOfflineTable(RAW_TABLE_NAME);
+  }
+
+  /// Runs `startReplaceSegments` with 'forceCleanup = true' on another thread, waits until it has passed the checks
+  /// before the lineage lock and is blocked on that lock, then ends 'lineageEntryIdToEnd'. Returns the root cause of
+  /// the start's failure.
+  private Throwable startReplaceSegmentsWhileEndingOtherEntry(List<String> segmentsFrom, List<String> segmentsTo,
+      String lineageEntryIdToEnd)
+      throws Exception {
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      Future<String> start;
+      // 'synchronized' is reentrant, so this thread can still end the other entry while holding the lineage lock
+      Object lineageLock = _helixResourceManager.getLineageUpdaterLock(OFFLINE_TABLE_NAME);
+      int lineageLockIdentity = System.identityHashCode(lineageLock);
+      synchronized (lineageLock) {
+        AtomicReference<Thread> startThread = new AtomicReference<>();
+        start = executor.submit(() -> {
+          startThread.set(Thread.currentThread());
+          return _helixResourceManager.startReplaceSegments(OFFLINE_TABLE_NAME, segmentsFrom, segmentsTo, true, null);
+        });
+        // Thread.State.BLOCKED alone can mean another monitor
+        TestUtils.waitForCondition(aVoid -> {
+          Thread thread = startThread.get();
+          if (thread == null) {
+            return false;
+          }
+          ThreadInfo threadInfo = ManagementFactory.getThreadMXBean().getThreadInfo(thread.threadId());
+          if (threadInfo == null || threadInfo.getThreadState() != Thread.State.BLOCKED) {
+            return false;
+          }
+          LockInfo lockInfo = threadInfo.getLockInfo();
+          return lockInfo != null && lockInfo.getIdentityHashCode() == lineageLockIdentity;
+        }, 10_000L, "startReplaceSegments did not reach the lineage lock");
+        _helixResourceManager.endReplaceSegments(OFFLINE_TABLE_NAME, lineageEntryIdToEnd, null);
+      }
+
+      String lineageEntryId;
+      try {
+        lineageEntryId = start.get(30, TimeUnit.SECONDS);
+      } catch (ExecutionException e) {
+        Throwable failure = e.getCause();
+        while (failure.getCause() != null) {
+          failure = failure.getCause();
+        }
+        return failure;
+      }
+      throw new AssertionError("startReplaceSegments should be rejected, but created lineage entry: " + lineageEntryId);
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test

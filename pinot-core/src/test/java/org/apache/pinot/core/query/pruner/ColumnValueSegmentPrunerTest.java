@@ -37,6 +37,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.pinot.core.query.request.context.QueryContext;
 import org.apache.pinot.core.query.request.context.utils.QueryContextConverterUtils;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImpl;
+import org.apache.pinot.segment.local.indexsegment.mutable.MutableSegmentImplTestUtils;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.SegmentMetadata;
 import org.apache.pinot.segment.spi.datasource.DataSource;
@@ -44,6 +46,7 @@ import org.apache.pinot.segment.spi.datasource.DataSourceMetadata;
 import org.apache.pinot.segment.spi.partition.PartitionFunctionFactory;
 import org.apache.pinot.spi.data.FieldSpec.DataType;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.data.readers.GenericRow;
 import org.apache.pinot.spi.env.PinotConfiguration;
 import org.apache.pinot.spi.exception.BadQueryRequestException;
 import org.apache.pinot.spi.exception.QueryCancelledException;
@@ -53,8 +56,12 @@ import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.testng.Assert.assertEquals;
@@ -76,13 +83,36 @@ public class ColumnValueSegmentPrunerTest {
   }
 
   @Test
+  public void testRangePruningUsesRepairedDictionaryBounds()
+      throws Exception {
+    Schema schema = new Schema.SchemaBuilder().setSchemaName("testTable")
+        .addSingleValueDimension("column", DataType.INT, Integer.MIN_VALUE).build();
+    MutableSegmentImpl segment = MutableSegmentImplTestUtils.createMutableSegmentImpl(schema, Set.of(), Set.of(),
+        Set.of(), false, false, true);
+    try {
+      GenericRow row = new GenericRow();
+      row.putValue("column", 42);
+      // Seed 42 first: repairing a value the failed row itself added to the dictionary makes the segment terminal.
+      segment.index(row, null);
+      MutableSegmentImplTestUtils.failNextForwardIndexWrite(segment, "column");
+      segment.index(row, null);
+
+      assertEquals(segment.getRecord(1, new GenericRow()).getValue("column"), Integer.MIN_VALUE);
+      // The fallback default must widen the bounds, or the min would still be 42 and `column < 0` would be pruned.
+      assertFalse(runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE column < 0"));
+      assertTrue(runPruner(segment, "SELECT COUNT(*) FROM testTable WHERE column > 100"));
+    } finally {
+      segment.destroy();
+    }
+  }
+
+  @Test
   public void testMinMaxValuePruning() {
     IndexSegment indexSegment = mockIndexSegment();
 
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq("column"), any(Schema.class))).thenReturn(dataSource);
-    DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
-    when(dataSourceMetadata.getDataType()).thenReturn(DataType.INT);
+    DataSourceMetadata dataSourceMetadata = mockIntDataSourceMetadata();
     when(dataSourceMetadata.getMinValue()).thenReturn(10);
     when(dataSourceMetadata.getMaxValue()).thenReturn(20);
     when(dataSource.getDataSourceMetadata()).thenReturn(dataSourceMetadata);
@@ -99,6 +129,7 @@ public class ColumnValueSegmentPrunerTest {
     assertTrue(runPruner(indexSegment, "SELECT COUNT(*) FROM testTable WHERE column > 20"));
     assertFalse(runPruner(indexSegment, "SELECT COUNT(*) FROM testTable WHERE column BETWEEN 20 AND 30"));
     assertTrue(runPruner(indexSegment, "SELECT COUNT(*) FROM testTable WHERE column BETWEEN 30 AND 40"));
+    verify(dataSourceMetadata).isOutsideMinMaxRange(30, true, 40, true);
     assertFalse(runPruner(indexSegment, "SELECT COUNT(*) FROM testTable WHERE column BETWEEN 10 AND 10"));
     assertFalse(runPruner(indexSegment, "SELECT COUNT(*) FROM testTable WHERE column BETWEEN 20 AND 20"));
     // Invalid range predicate
@@ -137,8 +168,7 @@ public class ColumnValueSegmentPrunerTest {
 
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq("column"), any(Schema.class))).thenReturn(dataSource);
-    DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
-    when(dataSourceMetadata.getDataType()).thenReturn(DataType.INT);
+    DataSourceMetadata dataSourceMetadata = mockIntDataSourceMetadata();
     when(dataSourceMetadata.getMinValue()).thenReturn(10);
     when(dataSourceMetadata.getMaxValue()).thenReturn(20);
     when(dataSource.getDataSourceMetadata()).thenReturn(dataSourceMetadata);
@@ -167,8 +197,7 @@ public class ColumnValueSegmentPrunerTest {
 
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq("column"), any(Schema.class))).thenReturn(dataSource);
-    DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
-    when(dataSourceMetadata.getDataType()).thenReturn(DataType.INT);
+    DataSourceMetadata dataSourceMetadata = mockIntDataSourceMetadata();
     when(dataSourceMetadata.getMinValue()).thenReturn(10);
     when(dataSourceMetadata.getMaxValue()).thenReturn(20);
     when(dataSource.getDataSourceMetadata()).thenReturn(dataSourceMetadata);
@@ -185,8 +214,7 @@ public class ColumnValueSegmentPrunerTest {
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq("column"), any(Schema.class))).thenReturn(dataSource);
 
-    DataSourceMetadata dataSourceMetadata = mock(DataSourceMetadata.class);
-    when(dataSourceMetadata.getDataType()).thenReturn(DataType.INT);
+    DataSourceMetadata dataSourceMetadata = mockIntDataSourceMetadata();
     when(dataSourceMetadata.getPartitionFunction()).thenReturn(
         PartitionFunctionFactory.getPartitionFunction("Modulo", 5, null));
     when(dataSourceMetadata.getPartitions()).thenReturn(Set.of(2));
@@ -398,6 +426,19 @@ public class ColumnValueSegmentPrunerTest {
     }
   }
 
+  @Test
+  public void testMinMaxPruningAcrossColumnTypes() {
+    IndexSegment matching = segmentWithRange(10, 20, () -> { });
+    IndexSegment nonMatching = segmentWithRange(DataType.LONG, 30L, 40L, () -> { });
+    List<IndexSegment> segments = List.of(matching, nonMatching, matching);
+    for (String predicate : List.of("column IN (0, 10, 20)", "column BETWEEN 10 AND 20")) {
+      QueryContext query = QueryContextConverterUtils.getQueryContext(
+          "SELECT COUNT(*) FROM testTable WHERE " + predicate);
+      query.setSchema(mock(Schema.class));
+      assertEquals(PRUNER.prune(segments, query), List.of(matching, matching));
+    }
+  }
+
   private QueryContext pruningQuery() {
     QueryContext query = QueryContextConverterUtils.getQueryContext(
         "SELECT COUNT(*) FROM testTable WHERE column = 10");
@@ -408,18 +449,34 @@ public class ColumnValueSegmentPrunerTest {
   }
 
   private IndexSegment segmentWithRange(int minValue, int maxValue, Runnable onAccess) {
+    return segmentWithRange(DataType.INT, minValue, maxValue, onAccess);
+  }
+
+  private IndexSegment segmentWithRange(DataType type, Comparable<?> minValue, Comparable<?> maxValue,
+      Runnable onAccess) {
     IndexSegment indexSegment = mockIndexSegment();
     DataSource dataSource = mock(DataSource.class);
     when(indexSegment.getDataSource(eq("column"), any(Schema.class))).thenAnswer(invocation -> {
       onAccess.run();
       return dataSource;
     });
-    DataSourceMetadata metadata = mock(DataSourceMetadata.class);
-    when(metadata.getDataType()).thenReturn(DataType.INT);
+    DataSourceMetadata metadata = mockDataSourceMetadata(type);
     when(metadata.getMinValue()).thenReturn(minValue);
     when(metadata.getMaxValue()).thenReturn(maxValue);
     when(dataSource.getDataSourceMetadata()).thenReturn(metadata);
     return indexSegment;
+  }
+
+  private DataSourceMetadata mockIntDataSourceMetadata() {
+    return mockDataSourceMetadata(DataType.INT);
+  }
+
+  private DataSourceMetadata mockDataSourceMetadata(DataType type) {
+    DataSourceMetadata metadata = mock(DataSourceMetadata.class);
+    when(metadata.getDataType()).thenReturn(type);
+    doCallRealMethod().when(metadata).isOutsideMinMaxRange(any(), anyBoolean(), any(), anyBoolean());
+    doCallRealMethod().when(metadata).isOutsideMinMaxRange(anyList());
+    return metadata;
   }
 
   private IndexSegment mockIndexSegment() {

@@ -21,6 +21,7 @@ package org.apache.pinot.segment.local.realtime.impl.invertedindex;
 import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.apache.pinot.common.utils.RoaringBitmapUtils;
 import org.apache.pinot.segment.spi.index.mutable.MutableInvertedIndex;
 import org.apache.pinot.segment.spi.index.mutable.ThreadSafeMutableRoaringBitmap;
 import org.roaringbitmap.buffer.MutableRoaringBitmap;
@@ -41,21 +42,30 @@ public class RealtimeInvertedIndex implements MutableInvertedIndex {
   }
 
   /// Adds the document id to the bitmap of the given dictionary id.
+  ///
+  /// Dictionary ids are usually appended in order. A repaired row can publish a later dict id first (the original
+  /// value was dictionary-indexed, then the forward write fell back to a default). Gap-fill empty bitmaps so
+  /// [#add] stays aligned with dictionary ids instead of throwing [IndexOutOfBoundsException].
   @Override
   public void add(int dictId, int docId) {
-    if (_bitmaps.size() == dictId) {
-      // Bitmap for the dictionary id does not exist, add a new bitmap into the list
-      ThreadSafeMutableRoaringBitmap bitmap = new ThreadSafeMutableRoaringBitmap(docId);
+    if (dictId < 0) {
+      throw new IllegalArgumentException("dictId must be non-negative: " + dictId);
+    }
+    if (dictId >= _bitmaps.size()) {
       try {
         _writeLock.lock();
-        _bitmaps.add(bitmap);
+        while (_bitmaps.size() < dictId) {
+          _bitmaps.add(new ThreadSafeMutableRoaringBitmap());
+        }
+        if (_bitmaps.size() == dictId) {
+          _bitmaps.add(new ThreadSafeMutableRoaringBitmap(docId));
+          return;
+        }
       } finally {
         _writeLock.unlock();
       }
-    } else {
-      // Bitmap for the dictionary id already exists, check and add document id into the bitmap
-      _bitmaps.get(dictId).add(docId);
     }
+    _bitmaps.get(dictId).add(docId);
   }
 
   /// Pre-creates an empty bitmap for the next dictionary id. Used by callers that reserve a
@@ -74,8 +84,10 @@ public class RealtimeInvertedIndex implements MutableInvertedIndex {
     }
   }
 
+  /// Returns the documents with the given dictionary id among the first `numDocs` documents, in a bitmap that is new on
+  /// each call, so the caller can modify it.
   @Override
-  public MutableRoaringBitmap getDocIds(int dictId) {
+  public MutableRoaringBitmap getDocIds(int dictId, int numDocs) {
     ThreadSafeMutableRoaringBitmap bitmap;
     try {
       _readLock.lock();
@@ -90,7 +102,9 @@ public class RealtimeInvertedIndex implements MutableInvertedIndex {
     } finally {
       _readLock.unlock();
     }
-    return bitmap.getMutableRoaringBitmap();
+    MutableRoaringBitmap docIds = bitmap.getMutableRoaringBitmap();
+    RoaringBitmapUtils.truncate(docIds, numDocs);
+    return docIds;
   }
 
   @Override

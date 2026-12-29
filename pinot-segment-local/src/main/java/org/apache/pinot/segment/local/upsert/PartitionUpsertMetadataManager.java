@@ -68,11 +68,46 @@ public interface PartitionUpsertMetadataManager extends Closeable {
   /// read-compare-update.
   void preloadSegment(ImmutableSegment segment);
 
+  /// Whether the manager supports checking record order before indexing. Legacy managers retain the original
+  /// `addRecord()`-based drop and marking behavior unless they opt in.
+  default boolean supportsOutOfOrderRecordCheck() {
+    return false;
+  }
+
+  /// Returns true if a newer record already exists for this primary key. Does not mutate metadata.
+  ///
+  /// Used to drop or mark out-of-order records before the physical write so a failed write cannot wipe the previous
+  /// valid location. A stopped manager reports out-of-order so the caller skips a write it can never claim.
+  default boolean isOutOfOrderRecord(RecordInfo recordInfo) {
+    return false;
+  }
+
+  /// Returns false when [#addRecord] will no-op because the manager is stopped.
+  default boolean isAcceptingRecords() {
+    return true;
+  }
+
+  /// Called instead of [#addRecord] for a record the consuming segment drops, without writing it, because
+  /// [#isOutOfOrderRecord] returned true. Does the out-of-order bookkeeping only and never changes the key's location:
+  /// the key may have been removed since that check, and the record has no doc to point at.
+  default void dropOutOfOrderRecord(MutableSegment segment, RecordInfo recordInfo) {
+  }
+
   /// Updates the upsert metadata for a new consumed record in the given consuming segment.
   boolean addRecord(MutableSegment segment, RecordInfo recordInfo);
 
   /// Replaces the upsert metadata for the old segment with the new immutable segment.
   void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment);
+
+  /// Hands the upsert state of `oldSegment` over to `segment` without replaying its rows, when `segment` is a new copy
+  /// of the same data, such as a reload that kept the local files. Returns `false`, having changed nothing, when the
+  /// manager does not support it or cannot prove the two copies hold the same rows with the same tie inputs; the
+  /// caller must then call [#replaceSegment]. On `true`, `segment` holds the bitmaps and record locations `oldSegment`
+  /// held, `oldSegment` is no longer tracked, and the caller must make `segment` the only copy queries can acquire,
+  /// without first exposing both copies together, since they share the same valid docs.
+  default boolean tryReplaceSegmentInPlace(ImmutableSegment segment, IndexSegment oldSegment) {
+    return false;
+  }
 
   /// Returns true when replacing the given segment reverts its keys to their previous locations.
   default boolean shouldRevertMetadataOnInconsistency(IndexSegment oldSegment) {

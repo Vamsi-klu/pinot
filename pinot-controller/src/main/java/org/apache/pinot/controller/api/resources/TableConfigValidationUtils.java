@@ -30,6 +30,7 @@ import org.apache.helix.model.InstanceConfig;
 import org.apache.pinot.common.assignment.InstanceAssignmentConfigUtils;
 import org.apache.pinot.common.assignment.InstancePartitions;
 import org.apache.pinot.common.assignment.InstancePartitionsUtils;
+import org.apache.pinot.common.evaluator.GroovyFunctionEvaluator;
 import org.apache.pinot.controller.ControllerConf;
 import org.apache.pinot.controller.api.exception.ControllerApplicationException;
 import org.apache.pinot.controller.helix.core.PinotHelixResourceManager;
@@ -43,7 +44,9 @@ import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.config.table.TableConfigValidatorRegistry;
 import org.apache.pinot.spi.config.table.TableType;
 import org.apache.pinot.spi.config.table.assignment.InstancePartitionsType;
+import org.apache.pinot.spi.data.FieldSpec;
 import org.apache.pinot.spi.data.Schema;
+import org.apache.pinot.spi.utils.CommonConstants.Groovy;
 import org.apache.pinot.spi.utils.builder.TableNameBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -80,6 +83,24 @@ public final class TableConfigValidationUtils {
     }
   }
 
+  /// Rejects legacy FieldSpec Groovy transforms before schema validation can compile them.
+  @SuppressWarnings("deprecation") // FieldSpec transforms remain supported in stored schemas.
+  static void validateSchemaGroovy(Schema schema, ControllerConf controllerConf) {
+    if (controllerConf.isDisableIngestionGroovy()) {
+      String groovyPrefix = GroovyFunctionEvaluator.getGroovyExpressionPrefix() + "(";
+      for (FieldSpec fieldSpec : schema.getAllFieldSpecs()) {
+        String transformFunction = fieldSpec.getTransformFunction();
+        if (transformFunction != null
+            && transformFunction.regionMatches(true, 0, groovyPrefix, 0, groovyPrefix.length())) {
+          throw new IllegalStateException(
+              "Groovy transform functions are disabled for schema. Found '" + transformFunction + "' for column '"
+                  + fieldSpec.getName() + "'. Set " + Groovy.INGESTION_GROOVY_DISABLED
+                  + "=false in cluster config to enable them");
+        }
+      }
+    }
+  }
+
   /// Validates a table config against the given schema and controller configuration.
   ///
   /// @param tableConfig   the table config to validate
@@ -98,12 +119,22 @@ public final class TableConfigValidationUtils {
       @Nullable EnumSet<ValidationType> skipTypes, PinotHelixResourceManager resourceManager,
       ControllerConf controllerConf, @Nullable PinotTaskManager taskManager,
       @Nullable TableConfig existingTableConfig) {
+    validateTableConfig(tableConfig, schema, skipTypes, resourceManager, controllerConf, taskManager,
+        existingTableConfig, true);
+  }
+
+  static void validateTableConfig(TableConfig tableConfig, Schema schema,
+      @Nullable EnumSet<ValidationType> skipTypes, PinotHelixResourceManager resourceManager,
+      ControllerConf controllerConf, @Nullable PinotTaskManager taskManager,
+      @Nullable TableConfig existingTableConfig, boolean checkStoredHybridConfig) {
     validateEnvironmentVariables(tableConfig);
     TableConfigUtils.validate(tableConfig, schema, skipTypes, existingTableConfig);
     TableConfigUtils.validateTableName(tableConfig);
     TableConfigUtils.ensureMinReplicas(tableConfig, controllerConf.getDefaultTableMinReplicas());
     TableConfigUtils.ensureStorageQuotaConstraints(tableConfig, controllerConf.getDimTableMaxSize());
-    checkHybridTableConfig(resourceManager, tableConfig);
+    if (checkStoredHybridConfig) {
+      checkHybridTableConfig(resourceManager, tableConfig);
+    }
     TaskConfigUtils.validateTaskConfigs(tableConfig, schema, taskManager, skipTypes);
     if (!ValidationType.INSTANCE_ASSIGNMENT.isSkipped(skipTypes)) {
       validateInstanceAssignment(resourceManager, tableConfig);

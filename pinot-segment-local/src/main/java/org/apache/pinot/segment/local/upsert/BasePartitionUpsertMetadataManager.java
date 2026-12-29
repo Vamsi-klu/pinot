@@ -26,6 +26,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -60,6 +61,7 @@ import org.apache.pinot.segment.local.upsert.DocIdsSnapshot.DocIdsType;
 import org.apache.pinot.segment.local.utils.HashUtils;
 import org.apache.pinot.segment.local.utils.SegmentPreloadUtils;
 import org.apache.pinot.segment.local.utils.WatermarkUtils;
+import org.apache.pinot.segment.spi.ColumnMetadata;
 import org.apache.pinot.segment.spi.ImmutableSegment;
 import org.apache.pinot.segment.spi.IndexSegment;
 import org.apache.pinot.segment.spi.MutableSegment;
@@ -88,6 +90,9 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   public static final double TTL_WATERMARK_NOT_SET = Double.NEGATIVE_INFINITY;
 
   protected static final long OUT_OF_ORDER_EVENT_MIN_REPORT_INTERVAL_NS = TimeUnit.MINUTES.toNanos(1);
+  /// Logged when a reload rebuilds a segment's upsert metadata. Takes the segment, the table and the reason.
+  protected static final String FULL_RELOAD_MESSAGE = "Full reload of segment: {}, table: {}, because {}. This is "
+      + "slower than a fast reload. Queries keep working, and no action is needed.";
 
   protected final String _tableNameWithType;
   protected final TableType _tableType;
@@ -105,9 +110,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   protected final ServerMetrics _serverMetrics;
   protected final Logger _logger;
 
-  // Tracks all the segments managed by this manager, excluding EmptySegment and segments out of metadata TTL.
-  // Basically, it's possible that some segments in the table partition are not tracked here, as their upsert metadata
-  // is not managed by the manager currently.
+  // Tracks all the segments managed by this manager, excluding EmptySegment. A segment added or preloaded out of
+  // metadata TTL is tracked too, with the valid docs of its snapshot, or with null valid docs when it has no snapshot.
   protected final Set<IndexSegment> _trackedSegments = ConcurrentHashMap.newKeySet();
   // Track all the immutable segments where changes took place since last snapshot was taken, along with their maximum
   // comparison values. The value must remain readable if a segment is destroyed while the snapshot pass is capping
@@ -349,14 +353,12 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     }
   }
 
-  protected double getMaxComparisonValue(IndexSegment segment) {
-    if (segment instanceof ImmutableSegmentImpl immutableSegment) {
-      return _segmentMaxComparisonValues.computeIfAbsent(immutableSegment,
-          key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-              .getMaxValue()).doubleValue());
-    }
-    return ((Number) segment.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
-        .getMaxValue()).doubleValue();
+  /// Only an [ImmutableSegmentImpl] has a max comparison value to read. A consuming segment has no column metadata, and
+  /// the column metadata of an [EmptyIndexSegment] returns null for the max value.
+  protected double getMaxComparisonValue(ImmutableSegmentImpl segment) {
+    return _segmentMaxComparisonValues.computeIfAbsent(segment,
+        key -> ((Number) key.getSegmentMetadata().getColumnMetadataFor(_comparisonColumns.get(0))
+            .getMaxValue()).doubleValue());
   }
 
   protected boolean isOutOfMetadataTTL(double maxComparisonValue) {
@@ -373,9 +375,10 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   protected boolean isOutOfMetadataTTL(IndexSegment segment) {
-    if (_metadataTTL > 0) {
-      double maxComparisonValue = getMaxComparisonValue(segment);
-      return isOutOfMetadataTTL(maxComparisonValue);
+    // Only an ImmutableSegmentImpl has a max comparison value to check. A consuming segment holds the latest records of
+    // the partition, and an empty segment holds no records, so both are within TTL.
+    if (_metadataTTL > 0 && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      return isOutOfMetadataTTL(getMaxComparisonValue(immutableSegment));
     }
     return false;
   }
@@ -383,11 +386,11 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   protected boolean skipAddSegmentOutOfTTL(ImmutableSegmentImpl segment) {
     String segmentName = segment.getSegmentName();
     _logger.info("Skip adding segment: {} because it's out of TTL", segmentName);
-    MutableRoaringBitmap validDocIdsSnapshot =
-        segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME);
-    if (validDocIdsSnapshot != null) {
-      MutableRoaringBitmap queryableDocIds = getQueryableDocIds(segment, validDocIdsSnapshot);
-      segment.enableUpsert(this, new ThreadSafeMutableRoaringBitmap(validDocIdsSnapshot),
+    MutableRoaringBitmap validDocIdsOnDiskBitmap =
+        segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+    if (validDocIdsOnDiskBitmap != null) {
+      MutableRoaringBitmap queryableDocIds = getQueryableDocIds(segment, validDocIdsOnDiskBitmap);
+      segment.enableUpsert(this, new ThreadSafeMutableRoaringBitmap(validDocIdsOnDiskBitmap),
           queryableDocIds != null ? new ThreadSafeMutableRoaringBitmap(queryableDocIds) : null);
     } else {
       _logger.warn("Failed to find validDocIds snapshot to add segment: {} out of TTL, treating all docs as valid",
@@ -397,11 +400,12 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     return true;
   }
 
-  protected boolean skipPreloadSegmentOutOfTTL(ImmutableSegmentImpl segment, MutableRoaringBitmap validDocIdsSnapshot) {
+  protected boolean skipPreloadSegmentOutOfTTL(ImmutableSegmentImpl segment,
+      MutableRoaringBitmap validDocIdsOnDiskBitmap) {
     String segmentName = segment.getSegmentName();
     _logger.info("Skip preloading segment: {} because it's out of TTL", segmentName);
-    MutableRoaringBitmap queryableDocIds = getQueryableDocIds(segment, validDocIdsSnapshot);
-    segment.enableUpsert(this, new ThreadSafeMutableRoaringBitmap(validDocIdsSnapshot),
+    MutableRoaringBitmap queryableDocIds = getQueryableDocIds(segment, validDocIdsOnDiskBitmap);
+    segment.enableUpsert(this, new ThreadSafeMutableRoaringBitmap(validDocIdsOnDiskBitmap),
         queryableDocIds != null ? new ThreadSafeMutableRoaringBitmap(queryableDocIds) : null);
     // Return true if segment is skipped. This boolean value allows subclass to decide whether to skip.
     return true;
@@ -487,13 +491,14 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     _logger.info("Preloading segment: {}, current primary key count: {}", segmentName, getNumPrimaryKeys());
     long startTimeMs = System.currentTimeMillis();
 
-    MutableRoaringBitmap validDocIds = segment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME);
-    Preconditions.checkState(validDocIds != null,
+    MutableRoaringBitmap validDocIdsOnDiskBitmap = segment.loadDocIdsFromSnapshot(
+        V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
+    Preconditions.checkState(validDocIdsOnDiskBitmap != null,
         "Snapshot of validDocIds is required to preload segment: %s, table: %s", segmentName, _tableNameWithType);
     // Cache the maximum even when the snapshot has no valid docs: preloadSegment() still tracks this segment for
     // snapshots, and another thread may destroy it while an updated marker is being read.
     double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(segment) : TTL_WATERMARK_NOT_SET;
-    if (validDocIds.isEmpty()) {
+    if (validDocIdsOnDiskBitmap.isEmpty()) {
       _logger.info("Skip preloading segment: {} without valid doc, current primary key count: {}",
           segment.getSegmentName(), getNumPrimaryKeys());
       ThreadSafeMutableRoaringBitmap queryableDocIds =
@@ -503,13 +508,14 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     }
     // Bump watermark after rows are added; see doAddSegment.
     if (isTTLEnabled() && canSkipSegmentOutOfTTL(maxComparisonValue)
-        && skipPreloadSegmentOutOfTTL(segment, validDocIds)) {
+        && skipPreloadSegmentOutOfTTL(segment, validDocIdsOnDiskBitmap)) {
       updateLargestSeenComparisonValue(maxComparisonValue);
       return;
     }
     try (UpsertUtils.RecordInfoReader recordInfoReader = new UpsertUtils.RecordInfoReader(segment, _primaryKeyColumns,
         _comparisonColumns, _deleteRecordColumn)) {
-      doPreloadSegment(segment, null, null, UpsertUtils.getRecordInfoIterator(recordInfoReader, validDocIds));
+      doPreloadSegment(segment, null, null,
+          UpsertUtils.getRecordInfoIterator(recordInfoReader, validDocIdsOnDiskBitmap));
     } catch (Exception e) {
       throw new RuntimeException(
           String.format("Caught exception while preloading segment: %s, table: %s", segmentName, _tableNameWithType),
@@ -601,6 +607,15 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   @Override
+  public boolean isAcceptingRecords() {
+    if (!startOperation()) {
+      return false;
+    }
+    finishOperation();
+    return true;
+  }
+
+  @Override
   public boolean addRecord(MutableSegment segment, RecordInfo recordInfo) {
     _gotFirstConsumingSegment = true;
     if (!startOperation()) {
@@ -624,6 +639,23 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   protected abstract boolean doAddRecord(MutableSegment segment, RecordInfo recordInfo);
 
   @Override
+  public void dropOutOfOrderRecord(MutableSegment segment, RecordInfo recordInfo) {
+    _gotFirstConsumingSegment = true;
+    if (!startOperation()) {
+      _logger.debug("Skip dropping record for segment: {} because metadata manager is already stopped",
+          segment.getSegmentName());
+      return;
+    }
+    try {
+      // The newer comparison value was read by isOutOfOrderRecord() and is not looked up again.
+      handleOutOfOrderEvent(null, recordInfo.getComparisonValue());
+      _trackedSegments.add(segment);
+    } finally {
+      finishOperation();
+    }
+  }
+
+  @Override
   public void replaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
     if (!startOperation()) {
       _logger.info("Skip replacing segment: {} because metadata manager is already stopped", segment.getSegmentName());
@@ -645,6 +677,119 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     }
   }
 
+  /// Runs the checks every manager shares, then [#doReplaceSegmentInPlace] for the manager's own state. The old copy
+  /// must be a tracked immutable segment, since a segment whose add failed partway is never tracked and must be
+  /// rebuilt by a replay. Both copies must hold the same file (same CRC and doc count), read the primary key,
+  /// comparison and delete columns from stored data rather than generated defaults, and carry the same tie time. The
+  /// old copy can still have null valid docs, as a segment added out of metadata TTL with no snapshot does.
+  @Override
+  public boolean tryReplaceSegmentInPlace(ImmutableSegment segment, IndexSegment oldSegment) {
+    if (!(segment instanceof ImmutableSegmentImpl newSegment)
+        || !(oldSegment instanceof ImmutableSegmentImpl oldImmutableSegment)) {
+      return false;
+    }
+    if (!startOperation()) {
+      return false;
+    }
+    startSegmentOperation();
+    try {
+      String segmentName = segment.getSegmentName();
+      if (!_trackedSegments.contains(oldImmutableSegment)) {
+        logFullReload(segmentName, "its current copy did not finish loading");
+        return false;
+      }
+      String differingInput = getDifferingUpsertInput(newSegment, oldImmutableSegment);
+      if (differingInput != null) {
+        logFullReload(segmentName, differingInput);
+        return false;
+      }
+      long startTimeMs = System.currentTimeMillis();
+      // Mark the old copy first, as a replay does when it moves its keys. A snapshot pass that runs during the swap
+      // then sees a changed segment whose lock it cannot take, and writes no first snapshot that could overlap a
+      // stale file of this segment. The mark leaves with the old copy below.
+      trackUpdatedSegmentsSinceLastSnapshot(oldImmutableSegment);
+      if (!doReplaceSegmentInPlace(newSegment, oldImmutableSegment)) {
+        return false;
+      }
+      // Writers keep updating the old copy's bitmap objects through locations that still name it, so the new copy must
+      // hold the very same objects. A manager that breaks this fails the reload, and the old copy stays registered.
+      Preconditions.checkState(newSegment.getValidDocIds() == oldImmutableSegment.getValidDocIds()
+              && newSegment.getQueryableDocIds() == oldImmutableSegment.getQueryableDocIds(),
+          "Manager replaced segment: %s in place without handing over the old copy's valid and queryable docs, "
+              + "table: %s", segmentName, _tableNameWithType);
+      _trackedSegments.add(newSegment);
+      trackSegmentForSnapshot(newSegment);
+      // Not untrackSegment(): a manager may release state there, such as a segment id, that the new copy now owns
+      removeFromTrackingSets(oldImmutableSegment);
+      _logger.info("Fast reload of segment: {}, table: {} finished in {} ms, because its data did not change. Kept {} "
+              + "valid rows.", segmentName, _tableNameWithType, System.currentTimeMillis() - startTimeMs,
+          newSegment.getValidDocIds() != null ? newSegment.getValidDocIds().getCardinality() : 0);
+      return true;
+    } finally {
+      finishSegmentOperation();
+      finishOperation();
+    }
+  }
+
+  /// Logs why a reload rebuilds a segment's upsert metadata instead of reusing it. `reason` follows "because".
+  protected void logFullReload(String segmentName, String reason) {
+    _logger.info(FULL_RELOAD_MESSAGE, segmentName, _tableNameWithType, reason);
+  }
+
+  /// Returns why the two copies may hold different upsert inputs, or null when they hold the same rows for every
+  /// one: the same file, upsert columns read from stored data in both, and the same tie time.
+  @Nullable
+  private String getDifferingUpsertInput(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
+    SegmentMetadata metadata = segment.getSegmentMetadata();
+    SegmentMetadata oldMetadata = oldSegment.getSegmentMetadata();
+    // The CRC covers every data and metadata file, so a same-name upload with different rows, such as an upsert
+    // compaction or another minion rewrite, never matches. An unknown CRC proves nothing and sends the replace to the
+    // replay.
+    if (metadata.getCrc() == Long.MIN_VALUE || metadata.getCrc() != oldMetadata.getCrc()) {
+      return "its data changed or its checksum is unknown";
+    }
+    if (metadata.getTotalDocs() != oldMetadata.getTotalDocs()) {
+      return "its row count changed";
+    }
+    if (getAuthoritativeUpdateOrCreationTime(segment) != getAuthoritativeUpdateOrCreationTime(oldSegment)) {
+      return "its creation or push time changed";
+    }
+    List<String> upsertColumns = new ArrayList<>(_primaryKeyColumns);
+    upsertColumns.addAll(_comparisonColumns);
+    if (_deleteRecordColumn != null) {
+      upsertColumns.add(_deleteRecordColumn);
+    }
+    for (String column : upsertColumns) {
+      // A generated column takes the schema default, which a reload may change without changing the CRC
+      ColumnMetadata columnMetadata = metadata.getColumnMetadataFor(column);
+      ColumnMetadata oldColumnMetadata = oldMetadata.getColumnMetadataFor(column);
+      if (columnMetadata == null || oldColumnMetadata == null || columnMetadata.isAutoGenerated()
+          || oldColumnMetadata.isAutoGenerated()) {
+        return "column " + column + " has no stored values in the segment";
+      }
+    }
+    return null;
+  }
+
+  /// Moves the manager's own upsert state from `oldSegment` to `segment`, such as record locations that refer to the
+  /// old copy, and enables upsert on `segment` with the old copy's valid and queryable docs objects. Returns `false`,
+  /// having changed nothing, when the state cannot be moved safely. It must not throw once it has moved any state,
+  /// because the caller can undo nothing. The default supports no in place replace.
+  ///
+  /// A replay that failed partway can leave the old copy tracked while some keys already point at the failed copy.
+  /// The shared checks cannot see that, so the manager must detect it and decline, or those keys stay on a copy that
+  /// is no longer registered.
+  ///
+  /// The manager need not wait for writers that resolved a record to the old copy. Instead, a writer that resolves a
+  /// copy through a manager-owned id must look the id up again after its bitmap update and call
+  /// [#trackUpdatedSegmentsSinceLastSnapshot] on the copy the id names then, if that is not the copy it updated. Those
+  /// writers are the consuming segment's ingestion, replays of other segments, the metadataTTL and deletedKeysTTL
+  /// sweeps, partial upsert reads of the old copy's previous row, and a consuming segment's revert and remove. The
+  /// SNAPSHOT view needs no such step, because it refreshes every copy that shares an updated copy's bitmap.
+  protected boolean doReplaceSegmentInPlace(ImmutableSegmentImpl segment, ImmutableSegmentImpl oldSegment) {
+    return false;
+  }
+
   protected void doReplaceSegment(ImmutableSegment segment, IndexSegment oldSegment) {
     String segmentName = segment.getSegmentName();
     Preconditions.checkArgument(segmentName.equals(oldSegment.getSegmentName()),
@@ -659,28 +804,34 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       replaceSegment(segment, null, null, null, oldSegment);
       return;
     }
+    Preconditions.checkArgument(segment instanceof ImmutableSegmentImpl,
+        "Got unsupported segment implementation: %s for segment: %s, table: %s", segment.getClass(), segmentName,
+        _tableNameWithType);
+    ImmutableSegmentImpl immutableSegment = (ImmutableSegmentImpl) segment;
     // Bump watermark after replaceSegment; see doAddSegment. A segment may be uploaded directly to the table to
     // replace an old one; the incoming validDocIds bitmap is not populated yet, so we cannot skip even if the
     // segment is out of TTL.
-    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(segment) : TTL_WATERMARK_NOT_SET;
+    double maxComparisonValue = isTTLEnabled() ? getMaxComparisonValue(immutableSegment) : TTL_WATERMARK_NOT_SET;
     try (UpsertUtils.RecordInfoReader recordInfoReader = new UpsertUtils.RecordInfoReader(segment, _primaryKeyColumns,
         _comparisonColumns, _deleteRecordColumn)) {
       // Reload-only fast path for an upsert + TTL table. The incoming segment carries a validDocIds snapshot ONLY when
       // the reload flow placed it there (see BaseTableDataManager.reloadSegment); segment commits and uploads always
       // build a fresh segment without one and fall through to the full scan below, unaffected. Rebuilding from just the
       // snapshot's valid docs avoids resurrecting primary keys already expired/deleted by TTL.
-      MutableRoaringBitmap validDocIdsSnapshot = null;
-      if (isTTLEnabled() && segment instanceof ImmutableSegmentImpl immutableSegment) {
-        validDocIdsSnapshot = immutableSegment.loadDocIdsFromSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME);
+      MutableRoaringBitmap validDocIdsOnDiskBitmap = null;
+      if (isTTLEnabled()) {
+        validDocIdsOnDiskBitmap = immutableSegment.loadDocIdsFromSnapshot(
+            V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
       }
       Iterator<RecordInfo> recordInfoIterator;
-      if (validDocIdsSnapshot != null) {
+      if (validDocIdsOnDiskBitmap != null) {
         // Rebuild from the snapshot's docIds as-is. On a forceDownload reload with a CRC mismatch the snapshot may have
         // been taken on a different copy of the segment, so its docIds are not guaranteed to map to the same rows here;
         // the operator accepted that risk by requesting forceDownload.
         _logger.info("Replacing segment: {} on reload using validDocIds snapshot with {} valid docs (snapshot docIds "
-            + "are used as-is and assumed to map to this segment)", segmentName, validDocIdsSnapshot.getCardinality());
-        recordInfoIterator = UpsertUtils.getRecordInfoIterator(recordInfoReader, validDocIdsSnapshot);
+            + "are used as-is and assumed to map to this segment)", segmentName,
+            validDocIdsOnDiskBitmap.getCardinality());
+        recordInfoIterator = UpsertUtils.getRecordInfoIterator(recordInfoReader, validDocIdsOnDiskBitmap);
       } else {
         // No validDocIds snapshot on the incoming segment: rebuild by scanning all docs in the segment.
         _logger.info("Replacing segment: {} using all {} docs (no validDocIds snapshot available)", segmentName,
@@ -929,8 +1080,15 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// @param hashFunction       hash function configured for Upsert's primary keys
   /// @return iterator that returns de-duplicated records. To resolve ties for comparison column values, we prefer to
   ///         return the latest record.
-  @SuppressWarnings({"rawtypes", "unchecked"})
   protected static Iterator<RecordInfo> resolveComparisonTies(Iterator<RecordInfo> recordInfoIterator,
+      HashFunction hashFunction) {
+    return getDeduplicatedRecordInfos(recordInfoIterator, hashFunction).iterator();
+  }
+
+  /// Returns the records that [#resolveComparisonTies] iterates over. The collection is not modified afterward, so
+  /// iterating it again returns the records in the same order.
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  protected static Collection<RecordInfo> getDeduplicatedRecordInfos(Iterator<RecordInfo> recordInfoIterator,
       HashFunction hashFunction) {
     Map<Object, RecordInfo> deDuplicatedRecordInfo = new HashMap<>();
     while (recordInfoIterator.hasNext()) {
@@ -948,7 +1106,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             return maxComparisonValueRecordInfo;
           });
     }
-    return deDuplicatedRecordInfo.values().iterator();
+    return deDuplicatedRecordInfo.values();
   }
 
   @Override
@@ -1092,6 +1250,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
       // processing the segment, which can hold the segmentLock for long, e.g. reloading the segment.
       String segmentName = segment.getSegmentName();
       Lock segmentLock = tableDataManager.getSegmentLock(segmentName);
+      Double mark = null;
+      boolean persisted = false;
       boolean locked = segmentLock.tryLock();
       if (!locked) {
         // The snapshot kept on disk might have become stale, so skip creating new snapshot files in the next loop to
@@ -1111,30 +1271,38 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
           isSegmentSkipped = true;
           continue;
         }
+        // Drop the mark before reading the bitmaps, so an update made after the read marks the segment again
+        mark = _updatedSegmentMaxComparisonValues.remove(segment);
         ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
         // NOTE: Segment out of TTL without snapshot might have null validDocIds
         if (validDocIds != null) {
-          ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsSnapshot = validDocIds.getBytesAndCardinality();
-          segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME, validDocIdsSnapshot,
-              DocIdsSnapshot.metadata(validDocIdsSnapshot, DocIdsType.VALID_DOC_IDS, trigger));
-          numPrimaryKeysInSnapshot += validDocIdsSnapshot.getCardinality();
+          ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsOnDiskBitmap =
+              validDocIds.getBytesAndCardinality();
+          segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME, validDocIdsOnDiskBitmap,
+              DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger));
+          numPrimaryKeysInSnapshot += validDocIdsOnDiskBitmap.getCardinality();
         }
         if (_deleteRecordColumn != null) {
           ThreadSafeMutableRoaringBitmap queryableDocIds = segment.getQueryableDocIds();
           if (queryableDocIds != null) {
-            ThreadSafeMutableRoaringBitmap.CardinalityAndBytes queryableDocIdsSnapshot =
+            ThreadSafeMutableRoaringBitmap.CardinalityAndBytes queryableDocIdsOnDiskBitmap =
                 queryableDocIds.getBytesAndCardinality();
-            segment.persistDocIdsSnapshot(V1Constants.QUERYABLE_DOC_IDS_SNAPSHOT_FILE_NAME, queryableDocIdsSnapshot,
-                DocIdsSnapshot.metadata(queryableDocIdsSnapshot, DocIdsType.QUERYABLE_DOC_IDS, trigger));
-            numQueryableDocIdsInSnapshot += queryableDocIdsSnapshot.getCardinality();
+            segment.persistDocIdsSnapshot(
+                V1Constants.QUERYABLE_DOC_IDS_ON_DISK_BITMAP_FILE_NAME, queryableDocIdsOnDiskBitmap,
+                DocIdsSnapshot.metadata(queryableDocIdsOnDiskBitmap, DocIdsType.QUERYABLE_DOC_IDS, trigger));
+            numQueryableDocIdsInSnapshot += queryableDocIdsOnDiskBitmap.getCardinality();
           }
         }
-        _updatedSegmentsSinceLastSnapshot.remove(segment);
         numImmutableSegments++;
+        persisted = true;
       } catch (Exception e) {
         _logger.warn("Caught exception while taking snapshot for segment: {}, skipping", segmentName, e);
         isSegmentSkipped = true;
       } finally {
+        // Also on an Error, such as an OutOfMemoryError, which the consumer thread survives
+        if (!persisted) {
+          restoreSnapshotMark(segment, mark);
+        }
         segmentLock.unlock();
       }
     }
@@ -1149,6 +1317,8 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
         // written for it, so the snapshots kept on disk remain disjoint, and the segment stays tracked as updated
         // to be retried in the next snapshot round. This is expected for the just committed segment, whose
         // segmentLock can still be held by the thread replacing it with the immutable one.
+        Double mark = null;
+        boolean persisted = false;
         boolean locked = segmentLock.tryLock();
         if (!locked) {
           _logger.warn("Could not get segmentLock to take snapshot for segment: {} w/o snapshot, skipping",
@@ -1162,33 +1332,39 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
             _logger.warn("Segment: {} got replaced or removed before taking snapshot, skipping", segmentName);
             continue;
           }
+          // Drop the mark before reading the bitmaps, so an update made after the read marks the segment again
+          mark = _updatedSegmentMaxComparisonValues.remove(segment);
           ThreadSafeMutableRoaringBitmap validDocIds = segment.getValidDocIds();
           // NOTE: Segment out of TTL without snapshot might have null validDocIds
           if (validDocIds != null) {
-            ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsSnapshot =
+            ThreadSafeMutableRoaringBitmap.CardinalityAndBytes validDocIdsOnDiskBitmap =
                 validDocIds.getBytesAndCardinality();
-            segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME, validDocIdsSnapshot,
-                DocIdsSnapshot.metadata(validDocIdsSnapshot, DocIdsType.VALID_DOC_IDS, trigger));
+            segment.persistDocIdsSnapshot(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME, validDocIdsOnDiskBitmap,
+                DocIdsSnapshot.metadata(validDocIdsOnDiskBitmap, DocIdsType.VALID_DOC_IDS, trigger));
             // The segment has its validDocIds snapshot file on disk now, so handle it as a segment with snapshot
             // from now on, even if persisting the queryableDocIds snapshot below fails.
             _segmentsWithSnapshot.add(segment);
-            numPrimaryKeysInSnapshot += validDocIdsSnapshot.getCardinality();
+            numPrimaryKeysInSnapshot += validDocIdsOnDiskBitmap.getCardinality();
           }
           if (_deleteRecordColumn != null) {
             ThreadSafeMutableRoaringBitmap queryableDocIds = segment.getQueryableDocIds();
             if (queryableDocIds != null) {
-              ThreadSafeMutableRoaringBitmap.CardinalityAndBytes queryableDocIdsSnapshot =
+              ThreadSafeMutableRoaringBitmap.CardinalityAndBytes queryableDocIdsOnDiskBitmap =
                   queryableDocIds.getBytesAndCardinality();
-              segment.persistDocIdsSnapshot(V1Constants.QUERYABLE_DOC_IDS_SNAPSHOT_FILE_NAME, queryableDocIdsSnapshot,
-                  DocIdsSnapshot.metadata(queryableDocIdsSnapshot, DocIdsType.QUERYABLE_DOC_IDS, trigger));
-              numQueryableDocIdsInSnapshot += queryableDocIdsSnapshot.getCardinality();
+              segment.persistDocIdsSnapshot(V1Constants.QUERYABLE_DOC_IDS_ON_DISK_BITMAP_FILE_NAME,
+                  queryableDocIdsOnDiskBitmap,
+                  DocIdsSnapshot.metadata(queryableDocIdsOnDiskBitmap, DocIdsType.QUERYABLE_DOC_IDS, trigger));
+              numQueryableDocIdsInSnapshot += queryableDocIdsOnDiskBitmap.getCardinality();
             }
           }
-          _updatedSegmentsSinceLastSnapshot.remove(segment);
           numImmutableSegments++;
+          persisted = true;
         } catch (Exception e) {
           _logger.warn("Caught exception while taking snapshot for segment: {} w/o snapshot, skipping", segmentName, e);
         } finally {
+          if (!persisted) {
+            restoreSnapshotMark(segment, mark);
+          }
           segmentLock.unlock();
         }
       }
@@ -1230,7 +1406,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     for (Map.Entry<ImmutableSegmentImpl, Double> entry : _updatedSegmentMaxComparisonValues.entrySet()) {
       double maxComparisonValue = entry.getValue();
       if (maxComparisonValue == TTL_WATERMARK_NOT_SET) {
-        // The marker may be visible before markSegmentUpdated() reads the maximum. Read it under the segment lock
+        // The marker may be visible before markUpdatedForSnapshot() reads the maximum. Read it under the segment lock
         // while the segment is still available; otherwise do not trust a stale snapshot.
         ImmutableSegmentImpl segment = entry.getKey();
         if (!segment.tryAcquireReadLock()) {
@@ -1284,9 +1460,9 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   }
 
   protected void deleteSnapshot(ImmutableSegmentImpl segment) {
-    segment.deleteSnapshotFile(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME);
+    segment.deleteSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
     if (_deleteRecordColumn != null) {
-      segment.deleteSnapshotFile(V1Constants.QUERYABLE_DOC_IDS_SNAPSHOT_FILE_NAME);
+      segment.deleteSnapshotFile(V1Constants.QUERYABLE_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
     }
   }
 
@@ -1442,13 +1618,20 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     trackUpdatedSegmentsSinceLastSnapshot(segment);
   }
 
-  protected void trackUpdatedSegmentsSinceLastSnapshot(IndexSegment segment) {
-    if (_enableSnapshot && segment instanceof ImmutableSegmentImpl immutableSegment) {
-      markSegmentUpdated(immutableSegment);
+  /// Puts back the mark a failed snapshot of the segment dropped, keeping any mark a writer added since.
+  private void restoreSnapshotMark(ImmutableSegmentImpl segment, @Nullable Double mark) {
+    if (mark != null) {
+      _updatedSegmentMaxComparisonValues.putIfAbsent(segment, mark);
     }
   }
 
-  private void markSegmentUpdated(ImmutableSegmentImpl segment) {
+  protected void trackUpdatedSegmentsSinceLastSnapshot(IndexSegment segment) {
+    if (_enableSnapshot && segment instanceof ImmutableSegmentImpl immutableSegment) {
+      markUpdatedForSnapshot(immutableSegment);
+    }
+  }
+
+  private void markUpdatedForSnapshot(ImmutableSegmentImpl segment) {
     // Every loaded TTL segment had its maximum cached before its rows were processed. Publish that value with the
     // marker so a snapshot never has to read metadata from a segment destroyed during this update.
     Double cachedMax = _metadataTTL > 0 ? _segmentMaxComparisonValues.get(segment) : null;
@@ -1478,12 +1661,16 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
     if (hasValidDocIdsSnapshotFile(segment)) {
       _segmentsWithSnapshot.add(segment);
     }
-    markSegmentUpdated(segment);
+    markUpdatedForSnapshot(segment);
   }
 
   /// Removes the segment from all the tracking sets. The segment is removed eagerly instead of waiting for the next
   /// snapshot round to clean it up, to not keep stale segment object references around.
   protected void untrackSegment(IndexSegment segment) {
+    removeFromTrackingSets(segment);
+  }
+
+  private void removeFromTrackingSets(IndexSegment segment) {
     _trackedSegments.remove(segment);
     _updatedSegmentsSinceLastSnapshot.remove(segment);
     _segmentsWithSnapshot.remove(segment);
@@ -1495,7 +1682,7 @@ public abstract class BasePartitionUpsertMetadataManager implements PartitionUps
   /// together, so a missing queryableDocIds snapshot file gets recreated the next time the segment's snapshot is
   /// taken.
   protected boolean hasValidDocIdsSnapshotFile(ImmutableSegmentImpl segment) {
-    return segment.hasSnapshotFile(V1Constants.VALID_DOC_IDS_SNAPSHOT_FILE_NAME);
+    return segment.hasSnapshotFile(V1Constants.VALID_DOC_IDS_ON_DISK_BITMAP_FILE_NAME);
   }
 
   protected void doClose()
