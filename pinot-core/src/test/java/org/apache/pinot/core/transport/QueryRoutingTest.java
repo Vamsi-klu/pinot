@@ -23,15 +23,21 @@ import com.google.common.util.concurrent.SettableFuture;
 import com.google.common.util.concurrent.Uninterruptibles;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.socket.SocketChannel;
 import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -41,7 +47,16 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import javax.annotation.Nullable;
 import org.apache.pinot.common.datatable.DataTable;
 import org.apache.pinot.common.datatable.DataTable.MetadataKey;
 import org.apache.pinot.common.metrics.BrokerMeter;
@@ -52,6 +67,7 @@ import org.apache.pinot.common.request.InstanceRequest;
 import org.apache.pinot.common.utils.DataSchema;
 import org.apache.pinot.core.common.datatable.DataTableBuilder;
 import org.apache.pinot.core.common.datatable.DataTableBuilderFactory;
+import org.apache.pinot.core.query.request.ServerQueryRequest;
 import org.apache.pinot.core.routing.SegmentsToQuery;
 import org.apache.pinot.core.transport.server.routing.stats.ServerRoutingStatsManager;
 import org.apache.pinot.segment.spi.memory.DataBuffer;
@@ -64,22 +80,30 @@ import org.apache.pinot.spi.metrics.PinotMetricUtils;
 import org.apache.pinot.spi.metrics.PinotMetricsRegistry;
 import org.apache.pinot.spi.utils.ByteArray;
 import org.apache.pinot.spi.utils.CommonConstants;
+import org.apache.pinot.spi.utils.CommonConstants.Broker.AdaptiveServerSelector;
 import org.apache.pinot.sql.parsers.CalciteSqlCompiler;
 import org.apache.pinot.util.TestUtils;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.protocol.TCompactProtocol;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 import static org.apache.pinot.core.transport.QueryServerTestUtils.startAndGetPort;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.testng.Assert.*;
 
 
 public class QueryRoutingTest {
   private static final BrokerRequest BROKER_REQUEST =
       CalciteSqlCompiler.compileToBrokerRequest("SELECT * FROM testTable");
+  private static final long PING_PRIMING_REQUEST_ID = 123L;
 
   private QueryRouter _queryRouter;
   private ServerRoutingStatsManager _serverRoutingStatsManager;
@@ -94,6 +118,8 @@ public class QueryRoutingTest {
   public void setUp() {
     Map<String, Object> properties = new HashMap<>();
     properties.put(CommonConstants.Broker.AdaptiveServerSelector.CONFIG_OF_ENABLE_STATS_COLLECTION, true);
+    // Keep the latency average stable between taking its snapshot and checking the update.
+    properties.put(AdaptiveServerSelector.CONFIG_OF_AUTODECAY_WINDOW_MS, 0L);
     PinotConfiguration cfg = new PinotConfiguration(properties);
     _serverRoutingStatsManager = new ServerRoutingStatsManager(cfg, mock(BrokerMetrics.class));
     _serverRoutingStatsManager.init();
@@ -159,6 +185,43 @@ public class QueryRoutingTest {
         new ServerRoutingStatsManager(new PinotConfiguration(properties), mock(BrokerMetrics.class));
     statsManager.init();
     return new QueryRouter("testBroker", null, null, statsManager, ThreadAccountantUtils.getNoOpAccountant());
+  }
+
+  private QueryRouter newIsolatedQueryRouter(int unansweredQueriesThreshold, long unansweredQueryGraceMs) {
+    Map<String, Object> properties = new HashMap<>();
+    properties.put(CommonConstants.Broker.AdaptiveServerSelector.CONFIG_OF_ENABLE_STATS_COLLECTION, true);
+    ServerRoutingStatsManager statsManager =
+        new ServerRoutingStatsManager(new PinotConfiguration(properties), mock(BrokerMetrics.class));
+    statsManager.init();
+    return new QueryRouter("testBroker", null, null, statsManager, ThreadAccountantUtils.getNoOpAccountant(),
+        unansweredQueriesThreshold, unansweredQueryGraceMs);
+  }
+
+  private AsyncQueryResponse submitRealtimeQuery(QueryRouter queryRouter, long requestId, long timeoutMs)
+      throws Exception {
+    AsyncQueryResponse asyncQueryResponse =
+        queryRouter.submitQuery(requestId, "testTable", null, null, BROKER_REQUEST, _routingTable, timeoutMs);
+    asyncQueryResponse.getFinalResponses();
+    return asyncQueryResponse;
+  }
+
+  private static void waitForUnansweredQueries(QueryRouter queryRouter, ServerRoutingInstance instance, int expected) {
+    TestUtils.waitForCondition(aVoid -> queryRouter.getUnansweredQueries(instance) == expected, 10L, 5_000L,
+        "Expected " + expected + " unanswered queries counted against " + instance);
+  }
+
+  /// A server that answers nothing until the test completes the current gate, and then answers every request it has
+  /// queued; the gate can be swapped to hold the next requests again. The scheduler returns the gate itself, so the
+  /// server's event loop is never blocked and keeps reading requests (and noticing closed connections).
+  private QueryServer getGatedQueryServer(AtomicReference<SettableFuture<DataBuffer>> gate) {
+    return QueryServerTestUtils.newQueryServer(queryRequest -> gate.get());
+  }
+
+  private static byte[] responseBytesForRequest(long requestId)
+      throws Exception {
+    DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+    dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+    return dataTable.toBytes();
   }
 
   @Test
@@ -282,18 +345,17 @@ public class QueryRoutingTest {
     assertEquals(response.size(), 1);
     assertTrue(response.containsKey(_offlineServerRoutingInstance));
     ServerResponse serverResponse = response.get(_offlineServerRoutingInstance);
-    assertNull(serverResponse.getDataTable());
+    assertNotNull(serverResponse.getDataTable());
+    assertTrue(serverResponse.getDataTable().getExceptions()
+        .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
     assertEquals(serverResponse.getResponseDelayMs(), -1);
     assertEquals(serverResponse.getResponseSize(), 0);
     assertEquals(serverResponse.getDeserializationTimeMs(), 0);
-    // Query should time out
-    assertTrue(System.currentTimeMillis() - startTimeMs >= 1000);
-    // A request left unanswered until the deadline produces a timeout and nothing else: the send succeeded and the
-    // channel was never torn down, so no failed server is reported. This is why the broker's failure detector cannot
-    // rely on getFailedServer() alone -- see FailureDetector#notifyServerNotResponded.
-    assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.TIMED_OUT);
+    assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.COMPLETED);
     assertNull(asyncQueryResponse.getException());
-    assertNull(asyncQueryResponse.getFailedServer());
+    assertEquals(asyncQueryResponse.getFailedServer(), _offlineServerRoutingInstance);
+    // Query should return immediately without waiting for timeout
+    assertTrue(System.currentTimeMillis() - startTimeMs < 1000);
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
     assertEquals(_serverRoutingStatsManager.fetchNumInFlightRequestsForServer(serverId).intValue(), 0);
@@ -322,20 +384,7 @@ public class QueryRoutingTest {
 
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
-    Double latencyAfter = _serverRoutingStatsManager.fetchEMALatencyForServer(serverId);
-
-    if (latencyBefore == null) {
-      // This means that no queries were run before this test. So we can just make sure that latencyAfter is equal to
-      //666.334.
-      // This corresponds to the EWMA value when a latency timeout value of 1000 is set. Latency set to timeout value
-      //when server side exception occurs.
-      double serverEWMALatency = 666.334;
-      // Leaving an error budget of 2%
-      double delta = 13.32;
-      assertEquals(latencyAfter, serverEWMALatency, delta);
-    } else {
-      assertTrue(latencyAfter > latencyBefore, latencyAfter + " should be greater than " + latencyBefore);
-    }
+    assertLatencyUpdate(serverId, latencyBefore, 1_000L);
   }
 
   @Test
@@ -363,17 +412,7 @@ public class QueryRoutingTest {
 
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
-
-    Double latencyAfter = _serverRoutingStatsManager.fetchEMALatencyForServer(serverId);
-
-    if (latencyBefore == null) {
-      // Latency for the server with client side exception is assigned as serverResponse.getResponseDelayMs() and the
-      //calculated
-      // EWMLatency for the server will be less than serverResponse.getResponseDelayMs()
-      assertTrue(latencyAfter <= serverResponse.getResponseDelayMs());
-    } else {
-      assertTrue(latencyAfter < latencyBefore, latencyAfter + " should be lesser than " + latencyBefore);
-    }
+    assertLatencyUpdate(serverId, latencyBefore, serverResponse.getResponseDelayMs());
   }
 
   @Test
@@ -401,19 +440,7 @@ public class QueryRoutingTest {
 
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
-    Double latencyAfter = _serverRoutingStatsManager.fetchEMALatencyForServer(serverId);
-
-    if (latencyBefore == null) {
-      // This means that no queries where run before this test. So we can just make sure that latencyAfter is equal
-      //to 666.334.
-      // This corresponds to the EWMA value when a latency timeout value of 1000 is set.
-      double serverEWMALatency = 666.334;
-      // Leaving an error budget of 2%
-      double delta = 13.32;
-      assertEquals(latencyAfter, serverEWMALatency, delta);
-    } else {
-      assertTrue(latencyAfter > latencyBefore, latencyAfter + " should be greater than " + latencyBefore);
-    }
+    assertLatencyUpdate(serverId, latencyBefore, 1_000L);
   }
 
   @Test
@@ -439,15 +466,20 @@ public class QueryRoutingTest {
 
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
-    Double latencyAfter = _serverRoutingStatsManager.fetchEMALatencyForServer(serverId);
+    assertLatencyUpdate(serverId, latencyBefore, serverResponse.getResponseDelayMs());
+  }
 
-    if (latencyBefore == null) {
-      // Latency for the server with no exceptions is assigned as serverResponse.getResponseDelayMs() and the calculated
-      // EWMLatency for the server will be less than serverResponse.getResponseDelayMs()
-      assertTrue(latencyAfter <= serverResponse.getResponseDelayMs());
-    } else {
-      assertTrue(latencyAfter < latencyBefore, latencyAfter + " should be lesser than " + latencyBefore);
-    }
+  private void assertLatencyUpdate(String serverId, @Nullable Double latencyBefore, long latencyMs) {
+    double previousAverage =
+        latencyBefore != null ? latencyBefore : AdaptiveServerSelector.DEFAULT_AVG_INITIALIZATION_VAL;
+    double alpha = AdaptiveServerSelector.DEFAULT_EWMA_ALPHA;
+    // Even a zero-millisecond response retains a contribution from the previous average.
+    double expectedAverage = latencyMs * alpha + previousAverage * (1 - alpha);
+    Double latencyAfter = _serverRoutingStatsManager.fetchEMALatencyForServer(serverId);
+    assertNotNull(latencyAfter, "No latency recorded for server " + serverId);
+    assertEquals(latencyAfter.doubleValue(), expectedAverage, 1e-6,
+        "Unexpected latency EWMA for server " + serverId + ": previous average=" + previousAverage + ", sample="
+            + latencyMs + "ms");
   }
 
   @Test
@@ -479,6 +511,86 @@ public class QueryRoutingTest {
     _requestCount += 2;
     waitForStatsUpdate(_requestCount);
     assertEquals(_serverRoutingStatsManager.fetchNumInFlightRequestsForServer(serverId).intValue(), 0);
+  }
+
+  /// The broker stamps each request with the time it stops waiting for it. With a zero clock-skew allowance, the
+  /// server caps the execution deadline at exactly that time, which makes the stamp visible.
+  @Test
+  public void testRequestCarriesBrokerDeadline()
+      throws Exception {
+    List<ServerQueryRequest> received = new CopyOnWriteArrayList<>();
+    _queryServer = QueryServerTestUtils.newQueryServer(0, zeroDeadlineAllowanceConfig(), queryRequest -> {
+      received.add(queryRequest);
+      return Futures.immediateFuture(emptyResponse(queryRequest.getRequestId()));
+    });
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newIsolatedQueryRouter();
+    try {
+      // BROKER_REQUEST carries no timeoutMs, so the server's own timeout (15s) is longer than the broker's wait
+      AsyncQueryResponse asyncQueryResponse =
+          queryRouter.submitQuery(1L, "testTable", BROKER_REQUEST, _routingTable, null, null, 5_000L);
+      asyncQueryResponse.getFinalResponses();
+
+      assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.COMPLETED);
+      assertEquals(received.size(), 1);
+      assertEquals(received.get(0).toExecutionContext("testServer").getActiveDeadlineMs(),
+          asyncQueryResponse.getMaxEndTimeMs());
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  /// End to end over Netty: a request held up on its way to the server until after the broker stopped waiting for it
+  /// is not executed, while the requests around it are. The server's read is held up by the request ahead of it, as
+  /// a stalled connection would.
+  @Test
+  public void testRequestPastDeadlineIsNotExecuted()
+      throws Exception {
+    List<Long> executed = new CopyOnWriteArrayList<>();
+    _queryServer = QueryServerTestUtils.newQueryServer(0, zeroDeadlineAllowanceConfig(), queryRequest -> {
+      long requestId = queryRequest.getRequestId();
+      executed.add(requestId);
+      if (requestId == 1L) {
+        // Runs on the connection's event loop, so the requests behind this one are read only after it returns
+        Uninterruptibles.sleepUninterruptibly(1_500L, TimeUnit.MILLISECONDS);
+      }
+      return Futures.immediateFuture(emptyResponse(requestId));
+    });
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newIsolatedQueryRouter();
+    try {
+      AsyncQueryResponse first =
+          queryRouter.submitQuery(1L, "testTable", BROKER_REQUEST, _routingTable, null, null, 10_000L);
+      AsyncQueryResponse late =
+          queryRouter.submitQuery(2L, "testTable", BROKER_REQUEST, _routingTable, null, null, 100L);
+      AsyncQueryResponse last =
+          queryRouter.submitQuery(3L, "testTable", BROKER_REQUEST, _routingTable, null, null, 10_000L);
+
+      late.getFinalResponses();
+      assertEquals(late.getStatus(), QueryResponse.Status.TIMED_OUT);
+      first.getFinalResponses();
+      last.getFinalResponses();
+      assertEquals(first.getStatus(), QueryResponse.Status.COMPLETED);
+      assertEquals(last.getStatus(), QueryResponse.Status.COMPLETED);
+      // The server reads the requests of a connection in order, so the second one was handled before the third
+      assertEquals(executed, List.of(1L, 3L));
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  private static PinotConfiguration zeroDeadlineAllowanceConfig() {
+    return new PinotConfiguration(Map.of(CommonConstants.Server.CONFIG_OF_REQUEST_DEADLINE_CLOCK_SKEW_MS, "0"));
+  }
+
+  private static DataBuffer emptyResponse(long requestId) {
+    DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+    dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+    try {
+      return dataTable.toDataBuffer();
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
+    }
   }
 
   @Test
@@ -771,6 +883,498 @@ public class QueryRoutingTest {
     }
   }
 
+  /// Readmission of a restarted server: every cached channel to it, one per table type, is closed and forgotten,
+  /// and the next query reconnects instead of writing into the channels of the previous process.
+  @Test
+  public void testEvictChannelsDropsBothTableTypesAndNextQueryReconnects()
+      throws Exception {
+    long requestId = 123;
+    DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+    dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+    byte[] responseBytes = dataTable.toBytes();
+    _queryServer = getQueryServer(0, responseBytes);
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newIsolatedQueryRouter();
+    try {
+      // Nothing cached yet
+      assertEquals(queryRouter.evictChannels(_serverInstance), 0);
+
+      // A hybrid query opens one channel per table type
+      AsyncQueryResponse asyncQueryResponse =
+          queryRouter.submitQuery(requestId, "testTable", BROKER_REQUEST, _routingTable, BROKER_REQUEST, _routingTable,
+              10_000L);
+      Map<ServerRoutingInstance, ServerResponse> response = asyncQueryResponse.getFinalResponses();
+      assertEquals(response.size(), 2);
+      assertNotNull(response.get(_offlineServerRoutingInstance).getDataTable());
+      assertNotNull(response.get(_realtimeServerRoutingInstance).getDataTable());
+      assertTrue(queryRouter.hasChannel(_serverInstance));
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 2, 10L, 5_000L,
+          "Expected one channel per table type on the server");
+
+      assertEquals(queryRouter.evictChannels(_serverInstance), 2);
+      assertEquals(queryRouter.evictChannels(_serverInstance), 0, "Nothing left to evict");
+      assertFalse(queryRouter.hasChannel(_serverInstance), "No channel left for the transport to vouch for");
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 0, 10L, 5_000L,
+          "Evicted channels were not closed");
+
+      // The next query reconnects and succeeds
+      asyncQueryResponse =
+          queryRouter.submitQuery(requestId, "testTable", BROKER_REQUEST, _routingTable, BROKER_REQUEST, _routingTable,
+              10_000L);
+      response = asyncQueryResponse.getFinalResponses();
+      assertEquals(response.size(), 2);
+      assertNotNull(response.get(_offlineServerRoutingInstance).getDataTable());
+      assertNotNull(response.get(_realtimeServerRoutingInstance).getDataTable());
+      assertNull(asyncQueryResponse.getException());
+      assertTrue(queryRouter.hasChannel(_serverInstance));
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 2, 10L, 5_000L,
+          "Expected fresh channels on the server");
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  /// A server toggled off and on again, not restarted, answers the query in flight on its old channel, while the next
+  /// query goes to a fresh connection; the old channel is closed once the query on it is past its deadline. A channel
+  /// that carries nothing is evicted, which costs the next query a reconnect.
+  @Test
+  public void testEnabledServerRetiresChannelThatCarriesQueries()
+      throws Exception {
+    long heldRequestId = 201;
+    long heldTimeoutMs = 2_000L;
+    SettableFuture<DataBuffer> heldAnswer = SettableFuture.create();
+    _queryServer = QueryServerTestUtils.newQueryServer(
+        queryRequest -> queryRequest.getRequestId() == heldRequestId ? heldAnswer
+            : Futures.immediateFuture(answerTo(queryRequest.getRequestId())));
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter router = newIsolatedQueryRouter();
+    try {
+      // Nothing left on the channel once its query is answered: evicted
+      AsyncQueryResponse answered =
+          router.submitQuery(202L, "testTable", BROKER_REQUEST, _routingTable, null, null, 10_000L);
+      assertNotNull(answered.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable());
+      Channel idleChannel = router.getServerChannels().getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+      assertEquals(router.evictChannelsOfEnabledServer(_serverInstance), 1);
+      TestUtils.waitForCondition(aVoid -> !idleChannel.isActive(), 10L, 5_000L, "Evicted channel was not closed");
+
+      // A query the server is still working on keeps its channel open across the enable
+      AsyncQueryResponse held =
+          router.submitQuery(heldRequestId, "testTable", BROKER_REQUEST, _routingTable, null, null, heldTimeoutMs);
+      Channel retiredChannel =
+          router.getServerChannels().getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+      assertNotSame(retiredChannel, idleChannel);
+      assertEquals(router.evictChannelsOfEnabledServer(_serverInstance), 0);
+      assertTrue(retiredChannel.isActive());
+
+      // The next query goes to a fresh connection
+      AsyncQueryResponse next =
+          router.submitQuery(203L, "testTable", BROKER_REQUEST, _routingTable, null, null, 10_000L);
+      assertNotNull(next.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable());
+      Channel freshChannel =
+          router.getServerChannels().getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+      assertNotSame(freshChannel, retiredChannel);
+      assertTrue(retiredChannel.isActive());
+      assertEquals(held.getStatus(), QueryResponse.Status.IN_PROGRESS);
+
+      // The held query is answered on the old channel, which is closed once that query is past its deadline
+      heldAnswer.set(answerTo(heldRequestId));
+      assertNotNull(held.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable());
+      assertEquals(held.getStatus(), QueryResponse.Status.COMPLETED);
+      TestUtils.waitForCondition(aVoid -> !retiredChannel.isActive(), 10L,
+          heldTimeoutMs + ServerChannels.RETIRED_CHANNEL_CLOSE_GRACE_MS + 5_000L, "Retired channel was not closed");
+      assertTrue(freshChannel.isActive());
+    } finally {
+      router.shutDown();
+    }
+  }
+
+  private static DataBuffer answerTo(long requestId) {
+    DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+    dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+    try {
+      return PinotByteBuffer.wrap(dataTable.toBytes());
+    } catch (IOException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  /// A query rejected because the channel's outbound queue is full fails, or skips the server, without reporting the
+  /// server: that is backpressure, which a healthy server draining a large request causes too.
+  @Test(dataProvider = "skipUnavailable")
+  public void testUnwritableRejectionDoesNotReportServer(boolean skip)
+      throws Exception {
+    initializeTestFixtures(12345);
+    QueryRouter router = newIsolatedQueryRouter();
+    try {
+      Channel unwritableChannel = mock(Channel.class);
+      when(unwritableChannel.isActive()).thenReturn(true);
+      when(unwritableChannel.isWritable()).thenReturn(false);
+      router.getServerChannels().getOrCreateServerChannel(_offlineServerRoutingInstance).setChannel(unwritableChannel);
+      BrokerRequest request = CalciteSqlCompiler.compileToBrokerRequest(
+          "SET skipUnavailableServers=" + skip + "; SELECT * FROM testTable");
+
+      AsyncQueryResponse response = router.submitQuery(301L, "testTable", request, _routingTable, null, null, 10_000L);
+      response.getFinalResponses();
+      assertEquals(response.getStatus(), skip ? QueryResponse.Status.COMPLETED : QueryResponse.Status.FAILED);
+      assertNull(response.getFailedServer());
+      verify(unwritableChannel, never()).writeAndFlush(any());
+    } finally {
+      router.shutDown();
+    }
+  }
+
+  @DataProvider
+  public Object[][] skipUnavailable() {
+    return new Object[][]{{false}, {true}};
+  }
+
+  /// Hold the old inactive event until the replacement query is registered, first before and then after pinning.
+  @SuppressWarnings("unchecked")
+  @Test(dataProvider = "skipUnavailable")
+  public void testDelayedRetiredChannelInactiveDoesNotFailReplacement(boolean skip)
+      throws Exception {
+    _queryServer = QueryServerTestUtils.newQueryServer(queryRequest -> SettableFuture.create());
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter router = newIsolatedQueryRouter();
+    ExecutorService sender = Executors.newSingleThreadExecutor();
+    ServerChannels.ServerChannel replacement = null;
+    boolean locked = false;
+    try {
+      BrokerRequest request = CalciteSqlCompiler.compileToBrokerRequest(
+          "SET skipUnavailableServers=" + skip + "; SELECT * FROM testTable");
+      Field channelsField = QueryRouter.class.getDeclaredField("_serverChannels");
+      channelsField.setAccessible(true);
+      ServerChannels channels = (ServerChannels) channelsField.get(router);
+      Field responsesField = QueryRouter.class.getDeclaredField("_asyncQueryResponseMap");
+      responsesField.setAccessible(true);
+      Map<Long, AsyncQueryResponse> responses =
+          (ConcurrentHashMap<Long, AsyncQueryResponse>) responsesField.get(router);
+      AsyncQueryResponse old = router.submitQuery(101L, "testTable", request, _routingTable, null, null, 10_000L);
+      Channel oldChannel = channels.getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+      DataTableHandler oldHandler = oldChannel.pipeline().get(DataTableHandler.class);
+      AtomicReference<ChannelHandlerContext> delayedInactive = new AtomicReference<>();
+      CountDownLatch inactiveArrived = new CountDownLatch(1);
+      oldChannel.eventLoop().submit(() -> oldChannel.pipeline().addBefore(
+          oldChannel.pipeline().context(oldHandler).name(), "delayInactive", new ChannelInboundHandlerAdapter() {
+            @Override
+            public void channelInactive(ChannelHandlerContext ctx) {
+              delayedInactive.set(ctx);
+              inactiveArrived.countDown();
+            }
+          })).sync();
+      assertEquals(router.evictChannels(_serverInstance), 1);
+      assertTrue(inactiveArrived.await(5L, TimeUnit.SECONDS));
+      replacement = channels.getOrCreateServerChannel(_offlineServerRoutingInstance);
+      replacement._channelLock.lock();
+      locked = true;
+      Future<AsyncQueryResponse> submitted = sender.submit(
+          () -> router.submitQuery(102L, "testTable", request, _routingTable, null, null, 10_000L));
+      TestUtils.waitForCondition(aVoid -> responses.containsKey(102L), 10L, 5_000L, "New query was not registered");
+      AsyncQueryResponse fresh = responses.get(102L);
+      // This is the real old handler and context captured by eviction, rather than an invented server-down event.
+      oldHandler.channelInactive(delayedInactive.get());
+      assertEquals(fresh.getStatus(), QueryResponse.Status.IN_PROGRESS);
+      assertNull(fresh.getFailedServer(), "A broker close must ignore a query that has not selected its channel yet");
+      assertNull(fresh.getException());
+      replacement._channelLock.unlock();
+      locked = false;
+      assertSame(submitted.get(5L, TimeUnit.SECONDS), fresh);
+      assertNotSame(replacement._channel, oldChannel);
+      oldHandler.channelInactive(delayedInactive.get());
+      assertEquals(fresh.getStatus(), QueryResponse.Status.IN_PROGRESS);
+      assertNull(fresh.getFailedServer());
+      assertNull(fresh.getException());
+      old.getFinalResponses();
+      assertEquals(old.getStatus(), skip ? QueryResponse.Status.COMPLETED : QueryResponse.Status.FAILED);
+      assertNull(old.getFailedServer(), "A broker-initiated close must not blame the server");
+      DataTable data = DataTableBuilderFactory.getEmptyDataTable();
+      data.getMetadata().put(MetadataKey.REQUEST_ID.getName(), "102");
+      router.receiveDataTable(_offlineServerRoutingInstance, data, 0, 0);
+      assertNotNull(fresh.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable());
+      assertEquals(fresh.getStatus(), QueryResponse.Status.COMPLETED);
+      AsyncQueryResponse genuine = router.submitQuery(103L, "testTable", request, _routingTable, null, null, 10_000L);
+      ChannelHandlerContext ctx = mock(ChannelHandlerContext.class);
+      when(ctx.channel()).thenReturn(replacement._channel);
+      replacement._channel.pipeline().get(DataTableHandler.class).channelInactive(ctx);
+      genuine.getFinalResponses();
+      assertEquals(genuine.getStatus(), skip ? QueryResponse.Status.COMPLETED : QueryResponse.Status.FAILED);
+      assertEquals(genuine.getFailedServer(), _offlineServerRoutingInstance);
+    } finally {
+      if (locked) {
+        replacement._channelLock.unlock();
+      }
+      sender.shutdownNow();
+      router.shutDown();
+    }
+  }
+
+  /// The retry probe used to look at the OFFLINE channel only. On a realtime-only cluster it therefore had no
+  /// channel to check, answered UNKNOWN, and the failure detector readmitted the server onto whatever channel was
+  /// cached.
+  @Test
+  public void testRetryProbeCoversRealtimeOnlyChannel()
+      throws Exception {
+    long requestId = 123;
+    _queryServer = getQueryServer(0, responseBytesForRequest(requestId));
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newIsolatedQueryRouter();
+    try {
+      assertFalse(queryRouter.hasChannel(_serverInstance), "No query sent yet");
+
+      AsyncQueryResponse asyncQueryResponse =
+          queryRouter.submitQuery(requestId, "testTable", null, null, BROKER_REQUEST, _routingTable, 10_000L);
+      assertNotNull(asyncQueryResponse.getFinalResponses().get(_realtimeServerRoutingInstance).getDataTable());
+      assertTrue(queryRouter.hasChannel(_serverInstance), "The REALTIME channel carries queries");
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 1, 10L, 5_000L,
+          "Expected the REALTIME channel on the server");
+      SocketChannel healthyChannel = _queryServer.getConnectedChannels().iterator().next();
+
+      // A healthy channel passes the probe and is kept, not replaced
+      assertTrue(queryRouter.connect(_serverInstance));
+      assertEquals(_queryServer.getConnectedChannelCount(), 1);
+      assertSame(_queryServer.getConnectedChannels().iterator().next(), healthyChannel);
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  /// A dead channel that still reports active answers nothing. Each unanswered query is judged a grace period after
+  /// its timeout; at the threshold the server is reported, and the channel is replaced by the next query to it
+  /// (so recovery does not depend on a failure detector being configured) or by the detector's probe. Timeouts
+  /// themselves never fail the query or blame the server on the spot.
+  @Test
+  public void testUnansweredQueriesReportServerAndReplaceChannel()
+      throws Exception {
+    long requestId = 123;
+    // Never completed: the server answers nothing for the whole test
+    AtomicReference<SettableFuture<DataBuffer>> gate = new AtomicReference<>(SettableFuture.create());
+    _queryServer = getGatedQueryServer(gate);
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    int threshold = 3;
+    long timeoutMs = 300L;
+    long graceMs = 200L;
+    QueryRouter queryRouter = newIsolatedQueryRouter(threshold, graceMs);
+    List<ServerRoutingInstance> reported = new CopyOnWriteArrayList<>();
+    queryRouter.setUnansweredServerReporter(reported::add);
+    try {
+      for (int i = 1; i <= threshold; i++) {
+        AsyncQueryResponse asyncQueryResponse = submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+        assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.TIMED_OUT);
+        assertNull(asyncQueryResponse.getFailedServer(), "A timeout blames nobody on the spot");
+        assertNull(asyncQueryResponse.getException(), "A timeout is not a send failure");
+        // Judged a grace period later; the count resets once the threshold is reached
+        waitForUnansweredQueries(queryRouter, _realtimeServerRoutingInstance, i < threshold ? i : 0);
+      }
+      TestUtils.waitForCondition(aVoid -> reported.equals(List.of(_realtimeServerRoutingInstance)), 10L, 5_000L,
+          "The server was not reported after " + threshold + " unanswered queries");
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 1, 10L, 5_000L,
+          "Expected the REALTIME channel on the server");
+      SocketChannel suspectChannel = _queryServer.getConnectedChannels().iterator().next();
+
+      // The next query is written to a fresh connection and the suspect channel is closed, without the server being
+      // reported again for the close
+      AsyncQueryResponse asyncQueryResponse = submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+      assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.TIMED_OUT);
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 1
+          && _queryServer.getConnectedChannels().iterator().next() != suspectChannel, 10L, 5_000L,
+          "The suspect channel was not replaced by the next query");
+      assertEquals(reported.size(), 1);
+      assertTrue(queryRouter.hasChannel(_serverInstance));
+
+      // The probe keeps the fresh channel ...
+      SocketChannel freshChannel = _queryServer.getConnectedChannels().iterator().next();
+      assertTrue(queryRouter.connect(_serverInstance));
+      assertEquals(_queryServer.getConnectedChannelCount(), 1);
+      assertSame(_queryServer.getConnectedChannels().iterator().next(), freshChannel);
+
+      // ... and replaces it once it is suspect in turn, which is the path the failure detector takes after a report
+      // (the first unanswered query above already counted once against the fresh channel)
+      for (int i = 2; i <= threshold; i++) {
+        submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+      }
+      TestUtils.waitForCondition(aVoid -> reported.size() == 2, 10L, 5_000L, "The server was not reported again");
+      assertTrue(queryRouter.connect(_serverInstance));
+      TestUtils.waitForCondition(aVoid -> _queryServer.getConnectedChannelCount() == 1
+          && _queryServer.getConnectedChannels().iterator().next() != freshChannel, 10L, 5_000L,
+          "The suspect channel was not replaced by the probe");
+    } finally {
+      gate.get().set(PinotByteBuffer.wrap(new byte[0]));
+      queryRouter.shutDown();
+    }
+  }
+
+  /// Any response from the server within the grace period, even a late one for a query that already timed out,
+  /// clears the query: a slow server that still answers is never mistaken for a dead channel, and a broker that was
+  /// late reading the responses does not blame the servers.
+  @Test
+  public void testLateResponseClearsUnansweredQuery()
+      throws Exception {
+    long requestId = 123;
+    AtomicReference<SettableFuture<DataBuffer>> gate = new AtomicReference<>(SettableFuture.create());
+    _queryServer = getGatedQueryServer(gate);
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    int threshold = 2;
+    long timeoutMs = 300L;
+    long graceMs = 1_000L;
+    QueryRouter queryRouter = newIsolatedQueryRouter(threshold, graceMs);
+    List<ServerRoutingInstance> reported = new CopyOnWriteArrayList<>();
+    queryRouter.setUnansweredServerReporter(reported::add);
+    try {
+      AsyncQueryResponse asyncQueryResponse = submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+      assertEquals(asyncQueryResponse.getStatus(), QueryResponse.Status.TIMED_OUT);
+      // The server answers the first query late, inside the grace period: useless to the query, proof of life for
+      // the channel
+      gate.getAndSet(SettableFuture.create()).set(PinotByteBuffer.wrap(responseBytesForRequest(requestId)));
+      Thread.sleep(graceMs + 500L);
+      assertEquals(queryRouter.getUnansweredQueries(_realtimeServerRoutingInstance), 0,
+          "A query answered within the grace period must not count");
+
+      // Two queries the server never answers do count, and reach the threshold
+      submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+      waitForUnansweredQueries(queryRouter, _realtimeServerRoutingInstance, 1);
+      assertTrue(reported.isEmpty());
+      submitRealtimeQuery(queryRouter, requestId, timeoutMs);
+      TestUtils.waitForCondition(aVoid -> reported.equals(List.of(_realtimeServerRoutingInstance)), 10L, 5_000L,
+          "The server was not reported");
+    } finally {
+      gate.get().set(PinotByteBuffer.wrap(new byte[0]));
+      queryRouter.shutDown();
+    }
+  }
+
+  /// A response frame counts as an answer from the server as soon as it arrives, before it is decoded: one that fails
+  /// to deserialize, a heap OOM included, still proves the server alive, so it must not count towards the unanswered
+  /// queries that get a channel replaced.
+  @Test
+  public void testUndecodableResponseStillCountsAsAnswer() {
+    QueryRouter queryRouter = mock(QueryRouter.class);
+    ServerRoutingInstance routingInstance = new ServerRoutingInstance("localhost", 12345, TableType.OFFLINE);
+    EmbeddedChannel channel = new EmbeddedChannel(
+        new DataTableHandler(queryRouter, ThreadAccountantUtils.getNoOpAccountant(), routingInstance));
+    try {
+      channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{1, 2, 3}));
+      verify(queryRouter).recordResponse(routingInstance);
+      verify(queryRouter, never()).receiveDataTable(any(), any(), anyInt(), anyInt());
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @Test
+  public void testMultiServerPartialResultsOnDeserializationError()
+      throws Exception {
+    long requestId = 123;
+    DataSchema dataSchema =
+        new DataSchema(new String[]{"column1"}, new DataSchema.ColumnDataType[]{DataSchema.ColumnDataType.STRING});
+    DataTableBuilder builder = DataTableBuilderFactory.getDataTableBuilder(dataSchema);
+    builder.startRow();
+    builder.setColumn(0, "value1");
+    builder.finishRow();
+    DataTable dataTableSuccess = builder.build();
+    dataTableSuccess.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(requestId));
+    byte[] successResponseBytes = dataTableSuccess.toBytes();
+
+    long timeoutMs = 10_000L;
+    QueryServer healthyServer = getQueryServer(0, successResponseBytes, 0);
+    int healthyPort = startAndGetPort(healthyServer);
+    QueryServer invalidServer = getQueryServer(0, new byte[0], 0);
+    int invalidPort = startAndGetPort(invalidServer);
+
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      ServerInstance healthyInstance = new ServerInstance("localhost", healthyPort);
+      ServerInstance invalidInstance = new ServerInstance("localhost", invalidPort);
+      ServerRoutingInstance healthyRoutingInstance =
+          healthyInstance.toServerRoutingInstance(TableType.OFFLINE, ServerInstance.RoutingType.NETTY);
+      ServerRoutingInstance invalidRoutingInstance =
+          invalidInstance.toServerRoutingInstance(TableType.OFFLINE, ServerInstance.RoutingType.NETTY);
+      Map<ServerInstance, SegmentsToQuery> routingTable =
+          Map.of(healthyInstance, new SegmentsToQuery(List.of(), List.of()),
+              invalidInstance, new SegmentsToQuery(List.of(), List.of()));
+
+      BrokerRequest brokerRequest =
+          CalciteSqlCompiler.compileToBrokerRequest("SET skipUnavailableServers=true; SELECT * FROM testTable");
+      long startTime = System.currentTimeMillis();
+      AsyncQueryResponse asyncQueryResponse =
+          queryRouter.submitQuery(requestId, "testTable", brokerRequest, routingTable, null, null, timeoutMs);
+      Map<ServerRoutingInstance, ServerResponse> response = asyncQueryResponse.getFinalResponses();
+      long elapsed = System.currentTimeMillis() - startTime;
+
+      assertEquals(response.size(), 2);
+      assertTrue(response.containsKey(healthyRoutingInstance));
+      assertTrue(response.containsKey(invalidRoutingInstance));
+
+      ServerResponse healthyResponse = response.get(healthyRoutingInstance);
+      assertNotNull(healthyResponse.getDataTable());
+      assertEquals(healthyResponse.getDataTable().getNumberOfRows(), 1);
+      assertEquals(healthyResponse.getDataTable().getString(0, 0), "value1");
+
+      ServerResponse invalidResponse = response.get(invalidRoutingInstance);
+      assertNotNull(invalidResponse.getDataTable());
+      assertTrue(invalidResponse.getDataTable().getExceptions()
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
+
+      assertEquals(asyncQueryResponse.getFailedServer(), invalidRoutingInstance);
+      assertTrue(elapsed < timeoutMs, "Expected immediate completion before timeout, elapsed=" + elapsed);
+    } finally {
+      healthyServer.shutDown();
+      invalidServer.shutDown();
+      queryRouter.shutDown();
+    }
+  }
+
+  @Test
+  public void testMultipleInFlightQueriesOnDeserializationError()
+      throws Exception {
+    SettableFuture<DataBuffer> responseFuture = SettableFuture.create();
+    CountDownLatch queriesReceivedLatch = new CountDownLatch(2);
+    _queryServer = QueryServerTestUtils.newQueryServer(invocation -> {
+      queriesReceivedLatch.countDown();
+      return responseFuture;
+    });
+    initializeTestFixtures(QueryServerTestUtils.startAndGetPort(_queryServer));
+
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      long timeoutMs = 10_000L;
+      long startTimeMs = System.currentTimeMillis();
+      AsyncQueryResponse response1 =
+          queryRouter.submitQuery(123L, "testTable", BROKER_REQUEST, _routingTable, null, null, timeoutMs);
+      AsyncQueryResponse response2 =
+          queryRouter.submitQuery(124L, "testTable", BROKER_REQUEST, _routingTable, null, null, timeoutMs);
+
+      assertTrue(queriesReceivedLatch.await(5, TimeUnit.SECONDS), "Both queries should have reached the server");
+
+      responseFuture.set(PinotByteBuffer.wrap(new byte[0]));
+
+      Map<ServerRoutingInstance, ServerResponse> responses1 = response1.getFinalResponses();
+      Map<ServerRoutingInstance, ServerResponse> responses2 = response2.getFinalResponses();
+      long elapsed = System.currentTimeMillis() - startTimeMs;
+
+      assertTrue(elapsed < timeoutMs, "Expected immediate completion before timeout, elapsed=" + elapsed);
+
+      assertEquals(response1.getStatus(), QueryResponse.Status.COMPLETED);
+      assertNull(response1.getException());
+      assertEquals(response1.getFailedServer(), _offlineServerRoutingInstance);
+      ServerResponse serverResponse1 = responses1.get(_offlineServerRoutingInstance);
+      assertNotNull(serverResponse1);
+      assertNotNull(serverResponse1.getDataTable());
+      assertTrue(serverResponse1.getDataTable().getExceptions()
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
+
+      assertEquals(response2.getStatus(), QueryResponse.Status.COMPLETED);
+      assertNull(response2.getException());
+      assertEquals(response2.getFailedServer(), _offlineServerRoutingInstance);
+      ServerResponse serverResponse2 = responses2.get(_offlineServerRoutingInstance);
+      assertNotNull(serverResponse2);
+      assertNotNull(serverResponse2.getDataTable());
+      assertTrue(serverResponse2.getDataTable().getExceptions()
+          .containsKey(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
   @Test
   public void testChannelActiveInactiveEmitPerServerTaggedMeters() {
     PinotMetricUtils.init(new PinotConfiguration());
@@ -824,6 +1428,62 @@ public class QueryRoutingTest {
     } finally {
       queryRouter.shutDown();
     }
+  }
+
+  @Test
+  public void testPingAcceptsLegacyTableMissingReplyWithoutClosingConnection()
+      throws Exception {
+    PingReplyHandler handler = new PingReplyHandler(false);
+    _queryServer = new QueryServer(0, null, handler);
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      DataTable response = queryRouter.submitQuery(PING_PRIMING_REQUEST_ID, "testTable", BROKER_REQUEST, _routingTable,
+          null, null, 5_000L).getFinalResponses().get(_offlineServerRoutingInstance).getDataTable();
+      assertNotNull(response);
+      assertTrue(response.getExceptions().isEmpty(), "The priming query must succeed");
+      Channel serverConnection = handler._primingConnection.get(5, TimeUnit.SECONDS);
+      ServerChannels channels = queryRouter.getServerChannels();
+      Channel brokerConnection = channels.getOrCreateServerChannel(_offlineServerRoutingInstance)._channel;
+
+      assertTrue(queryRouter.ping(_serverInstance, 5_000L), "A decoded table-missing reply proves liveness");
+      ChannelFuture tableMissingWrite = handler._tableMissingWrite.get(5, TimeUnit.SECONDS);
+      tableMissingWrite.get(5, TimeUnit.SECONDS);
+      assertSame(tableMissingWrite.channel(), serverConnection,
+          "The server must send the table-missing reply over the priming query's connection");
+      // Check on the event loop so an incorrectly queued close cannot race the assertion.
+      assertTrue(brokerConnection.eventLoop().submit(brokerConnection::isActive).get(5, TimeUnit.SECONDS),
+          "The connection that carried the legacy reply must stay active");
+      assertSame(channels.getOrCreateServerChannel(_offlineServerRoutingInstance)._channel, brokerConnection);
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  @Test
+  public void testPingRejectsUndecodableReply()
+      throws Exception {
+    _queryServer = new QueryServer(0, null, new PingReplyHandler(true));
+    initializeTestFixtures(startAndGetPort(_queryServer));
+    QueryRouter queryRouter = newQueryRouterWithoutStats();
+    try {
+      AsyncQueryResponse pendingQuery = queryRouter.submitQuery(PING_PRIMING_REQUEST_ID, "testTable", BROKER_REQUEST,
+          _routingTable, null, null, 10_000L);
+
+      assertFalse(queryRouter.ping(_serverInstance, 5_000L), "An undecodable reply must not prove ping liveness");
+      // The pending query on the same connection distinguishes a decode failure from an unanswered ping.
+      DataTable response = pendingQuery.getFinalResponses().get(_offlineServerRoutingInstance).getDataTable();
+      assertNotNull(response, "The broker must have handled a decode failure, not just closed a silent connection");
+      assertEquals(response.getExceptions().keySet(), Set.of(QueryErrorCode.DATA_TABLE_DESERIALIZATION.getId()));
+    } finally {
+      queryRouter.shutDown();
+    }
+  }
+
+  private static QueryRouter newQueryRouterWithoutStats() {
+    ServerRoutingStatsManager statsManager =
+        new ServerRoutingStatsManager(new PinotConfiguration(), BrokerMetrics.get());
+    return new QueryRouter("testBroker", null, null, statsManager, ThreadAccountantUtils.getNoOpAccountant());
   }
 
   /// The property that keeps busy servers in routing: the ping is answered from the server's network thread, so it
@@ -1019,6 +1679,42 @@ public class QueryRoutingTest {
       pingConnection.finishAndReleaseAll();
       freshConnection.finishAndReleaseAll();
       queryRouter.shutDown();
+    }
+  }
+
+  /// Handles the fallback SQL by table name, like a legacy server that ignores the ping flag.
+  @ChannelHandler.Sharable
+  private static class PingReplyHandler extends SimpleChannelInboundHandler<ByteBuf> {
+    private final boolean _malformedReply;
+    private final SettableFuture<Channel> _primingConnection = SettableFuture.create();
+    private final SettableFuture<ChannelFuture> _tableMissingWrite = SettableFuture.create();
+
+    PingReplyHandler(boolean malformedReply) {
+      _malformedReply = malformedReply;
+    }
+
+    @Override
+    protected void channelRead0(ChannelHandlerContext ctx, ByteBuf msg)
+        throws Exception {
+      byte[] requestBytes = new byte[msg.readableBytes()];
+      msg.readBytes(requestBytes);
+      InstanceRequest request = new InstanceRequest();
+      new TDeserializer(new TCompactProtocol.Factory()).deserialize(request, requestBytes);
+      String tableName = request.getQuery().getPinotQuery().getDataSource().getTableName();
+      if ("pinotBrokerPing_OFFLINE".equals(tableName)) {
+        if (_malformedReply) {
+          ctx.writeAndFlush(Unpooled.wrappedBuffer(new byte[0]));
+        } else {
+          DataTable dataTable = DataTableBuilderFactory.getEmptyDataTable();
+          dataTable.getMetadata().put(MetadataKey.REQUEST_ID.getName(), Long.toString(request.getRequestId()));
+          dataTable.addException(QueryErrorCode.SERVER_TABLE_MISSING, "Failed to find table: pinotBrokerPing_OFFLINE");
+          _tableMissingWrite.set(ctx.writeAndFlush(Unpooled.wrappedBuffer(dataTable.toBytes())));
+        }
+      } else if (!_malformedReply && request.getRequestId() == PING_PRIMING_REQUEST_ID
+          && "testTable".equals(tableName)) {
+        _primingConnection.set(ctx.channel());
+        ctx.writeAndFlush(Unpooled.wrappedBuffer(dataTableBytesWithRequestId(request.getRequestId())));
+      }
     }
   }
 

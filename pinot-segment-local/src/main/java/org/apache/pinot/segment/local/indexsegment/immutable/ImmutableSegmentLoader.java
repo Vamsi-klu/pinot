@@ -32,8 +32,8 @@ import org.apache.pinot.segment.local.segment.index.column.PhysicalColumnIndexCo
 import org.apache.pinot.segment.local.segment.index.converter.SegmentFormatConverterFactory;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.index.loader.SegmentPreProcessor;
+import org.apache.pinot.segment.local.segment.index.loader.defaultcolumn.DefaultColumnPublishMarker;
 import org.apache.pinot.segment.local.segment.index.readers.text.MultiColumnLuceneTextIndexReader;
-import org.apache.pinot.segment.local.segment.store.SegmentLocalFSDirectory;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnContext;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProvider;
 import org.apache.pinot.segment.local.segment.virtualcolumn.VirtualColumnProviderFactory;
@@ -213,9 +213,8 @@ public class ImmutableSegmentLoader {
       @Nullable Schema schema)
       throws Exception {
     // Preprocessing uses mutable metadata. Only the final immutable serving path uses the mapped representation.
-    if (indexLoadingConfig.isMappedSegmentMetadataEnabled()
-        && segmentDirectory instanceof SegmentLocalFSDirectory localDirectory) {
-      localDirectory.loadMappedMetadata();
+    if (indexLoadingConfig.isMappedSegmentMetadataEnabled()) {
+      segmentDirectory.loadMappedMetadata();
     }
     SegmentMetadataImpl segmentMetadata = segmentDirectory.getSegmentMetadata();
     if (segmentMetadata.getTotalDocs() == 0) {
@@ -302,10 +301,13 @@ public class ImmutableSegmentLoader {
   /// segment format, adding new indices or updating default columns.
   public static boolean needPreprocess(SegmentDirectory segmentDirectory, IndexLoadingConfig indexLoadingConfig)
       throws Exception {
+    // A directory left by an unfinished default column update cannot be served, whatever the loading config says.
+    SegmentMetadataImpl segmentMetadata = segmentDirectory.getSegmentMetadata();
+    DefaultColumnPublishMarker.checkNotPresent(segmentMetadata.getIndexDir(), segmentMetadata.getName());
     if (indexLoadingConfig.isSkipSegmentPreprocess()) {
       return false;
     }
-    if (needConvertSegmentFormat(indexLoadingConfig, segmentDirectory.getSegmentMetadata())) {
+    if (needConvertSegmentFormat(indexLoadingConfig, segmentMetadata)) {
       return true;
     }
     // Preprocess requires table config and schema
